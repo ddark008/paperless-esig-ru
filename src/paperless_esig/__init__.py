@@ -1,7 +1,3 @@
-"""Paperless-ngx EU e-signature parser package.
+"""Russian detached-signature support for Paperless-ngx, GPL-3.0-or-later."""
 
-Handles ETSI ASiC-E containers (.edoc/.asice/.bdoc/.adoc), CAdES
-signatures (.p7m/.p7s) and PAdES-signed PDFs.
-"""
-
-__version__ = "0.3.0"
+__version__ = "0.1.1"

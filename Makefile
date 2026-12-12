@@ -1,29 +1,16 @@
-PAPERLESS_NGX_SRC ?= $(CURDIR)/../paperless-ngx/src
-IMAGE ?= paperless-ngx-esig
+.PHONY: test image integration-test
 
-.PHONY: help venv test lint build docker docker-local clean
+test:
+	uv run pytest
 
-help: ## Show available commands
-	@grep -E '^[a-zA-Z_-]+:.*?## ' $(MAKEFILE_LIST) | awk 'BEGIN {FS = ":.*?## "}; {printf "  \033[36m%-15s\033[0m %s\n", $$1, $$2}'
+image:
+	podman build --format docker -t paperless-esig-ru:0.1.1 .
 
-venv: ## Create a virtual environment and install dev dependencies
-	uv sync
-
-test: ## Run the test suite (requires a Paperless-ngx checkout; see README)
-	PYTHONPATH=$(PAPERLESS_NGX_SRC) uv run pytest
-
-lint: ## Run ruff
-	uv run ruff check src tests
-
-build: ## Build the wheel and sdist into dist/
-	uv build
-
-docker: ## Build the Docker image (latest release from PyPI)
-	docker build -t $(IMAGE) .
-
-docker-local: ## Build the Docker image from your local checkout
-	docker build --build-arg ESIG_SOURCE=local -t $(IMAGE) .
-
-clean: ## Remove build artifacts and caches
-	rm -rf dist build src/paperless_esig.egg-info .pytest_cache .ruff_cache
-	find . -name __pycache__ -type d -exec rm -rf {} +
+integration-test:
+	podman run --rm --network none --entrypoint python3 \
+		-e PAPERLESS_SECRET_KEY=isolated-local-regression-key \
+		-e PAPERLESS_DATA_DIR=/tmp -e PAPERLESS_MEDIA_ROOT=/tmp -e PAPERLESS_LOGGING_DIR=/tmp \
+		-e PYTHONPATH=/code:/usr/src/paperless/src \
+		-v "${CURDIR}/src:/code:ro" -v "${CURDIR}/tests:/tests:ro" \
+		localhost/paperless-esig-ru:0.1.1 \
+		-c 'import os, runpy; os.environ["DJANGO_SETTINGS_MODULE"]="paperless.settings"; import django; django.setup(); runpy.run_path("/tests/paperless_regressions.py", run_name="__main__")'

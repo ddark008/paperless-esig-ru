@@ -1,0 +1,32 @@
+[
+  {
+    "file": "guc-2021.cer",
+    "sha256": "d5a17174722fa9719fe3e82a2bc0b9fd834c158603194c45a395dc66e02cd891",
+    "source": "https://moscow.roskazna.gov.ru/gis/udostoveryayuschiy-centr/kornevye-sertifikaty-i-spiski-annulirovannyh-sertifikatov",
+    "provenance": "Treasury HTTPS"
+  },
+  {
+    "file": "guc-2022.cer",
+    "sha256": "4bb37cc7c0ff4bf2aa893e95076ebb3565c69237ee1b61635beee4c1966495c7",
+    "source": "https://moscow.roskazna.gov.ru/gis/udostoveryayuschiy-centr/kornevye-sertifikaty-i-spiski-annulirovannyh-sertifikatov",
+    "provenance": "Treasury HTTPS"
+  },
+  {
+    "file": "guc-2026.cer",
+    "sha256": "a2375989f1e52984eb138416012e1d302b44c2026290d45890640c739dd32aa8",
+    "source": "https://moscow.roskazna.gov.ru/gis/udostoveryayuschiy-centr/kornevye-sertifikaty-i-spiski-annulirovannyh-sertifikatov",
+    "provenance": "HTTP from Treasury; matched another CA over HTTPS"
+  },
+  {
+    "file": "guc-gost-2012.cer",
+    "sha256": "bae62b5b7bede326b06856fb67a2a471268f9f404e5b18fdf40261c3e63010b1",
+    "source": "https://moscow.roskazna.gov.ru/gis/udostoveryayuschiy-centr/kornevye-sertifikaty-i-spiski-annulirovannyh-sertifikatov",
+    "provenance": "Treasury HTTPS"
+  },
+  {
+    "file": "guc-legacy.cer",
+    "sha256": "4e450e4971f2d77d22567b55ecc2162b3dfd0d2fa6a8da8a92cdcabc80489b59",
+    "source": "https://moscow.roskazna.gov.ru/gis/udostoveryayuschiy-centr/kornevye-sertifikaty-i-spiski-annulirovannyh-sertifikatov",
+    "provenance": "Treasury HTTPS"
+  }
+]

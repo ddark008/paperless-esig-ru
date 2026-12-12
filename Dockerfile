@@ -1,34 +1,31 @@
-# Paperless-ngx image with the paperless-esig parser pre-installed.
-#
-# Examples:
-#
-#   # latest release from PyPI (default)
-#   docker build -t paperless-ngx-esig .
-#
-#   # a specific release
-#   docker build --build-arg ESIG_VERSION=0.3.0 -t paperless-ngx-esig .
-#
-#   # your local checkout (for development / unreleased changes)
-#   docker build --build-arg ESIG_SOURCE=local -t paperless-ngx-esig .
-#
-#   # a specific Paperless-ngx base version
-#   docker build --build-arg PAPERLESS_VERSION=2.14.7 -t paperless-ngx-esig .
-#
-# Then point your docker-compose.yml at the resulting image instead of
-# the stock ghcr.io/paperless-ngx/paperless-ngx one.
+ARG PAPERLESS_IMAGE=ghcr.io/paperless-ngx/paperless-ngx:3.5.1
+FROM ${PAPERLESS_IMAGE} AS runtime
+USER root
+RUN sed -i 's|http://deb.debian.org|https://deb.debian.org|g' /etc/apt/sources.list.d/debian.sources && \
+    apt-get update && apt-get install -y --no-install-recommends openssl libssl3t64 && \
+    rm -rf /var/lib/apt/lists/*
 
-ARG PAPERLESS_VERSION=latest
-FROM ghcr.io/paperless-ngx/paperless-ngx:${PAPERLESS_VERSION}
+FROM runtime AS gost
+RUN apt-get update && apt-get install -y --no-install-recommends build-essential cmake git libssl-dev
+RUN git clone https://github.com/gost-engine/engine.git /tmp/gost && \
+    git -C /tmp/gost checkout 09fdd535fae018815651f34af6462fc280c3002e && \
+    git -C /tmp/gost submodule update --init --recursive && \
+    cmake -S /tmp/gost -B /tmp/gost-build -DOPENSSL_ROOT_DIR=/usr \
+      -DOPENSSL_INCLUDE_DIR=/usr/include \
+      -DOPENSSL_CRYPTO_LIBRARY=/usr/lib/$(gcc -dumpmachine)/libcrypto.so.3 \
+      -DOPENSSL_SSL_LIBRARY=/usr/lib/$(gcc -dumpmachine)/libssl.so.3 \
+      -DOPENSSL_ENGINES_DIR=/usr/lib/$(gcc -dumpmachine)/engines-3 \
+      -DCMAKE_INSTALL_PREFIX=/usr -DCMAKE_BUILD_TYPE=Release -DGOST_BUILD_PROVIDER=OFF -DGOST_BUILD_ENGINE=ON && \
+    cmake --build /tmp/gost-build -j2 && \
+    cmake --install /tmp/gost-build && \
+    mkdir -p /out && cp /usr/lib/$(gcc -dumpmachine)/engines-3/gost.so /out/gost.so
 
-ARG ESIG_SOURCE=pypi
-ARG ESIG_VERSION=latest
-
-COPY . /usr/src/paperless-esig
-
-RUN if [ "$ESIG_SOURCE" = "local" ]; then \
-      uv pip install --system --no-python-downloads /usr/src/paperless-esig; \
-    elif [ "$ESIG_VERSION" = "latest" ]; then \
-      uv pip install --system --no-python-downloads paperless-esig; \
-    else \
-      uv pip install --system --no-python-downloads "paperless-esig==${ESIG_VERSION}"; \
-    fi
+FROM runtime
+COPY --from=gost /out/gost.so /tmp/esig-gost.so
+COPY pyproject.toml README.md /tmp/esig/
+COPY src /tmp/esig/src
+RUN install -m 755 /tmp/esig-gost.so "$(openssl version -e | cut -d '"' -f2)/gost.so" && \
+    uv pip install --system --no-python-downloads /tmp/esig && \
+    rm -rf /tmp/esig /tmp/esig-gost.so
+COPY docker/rootfs/ /
+ENV PAPERLESS_APPS=paperless_esig
