@@ -83,7 +83,27 @@ def protect_consume_task(task):
         if digest(working) != checksum or digest(original) != checksum:
             raise ParseError(f"ZIP изменился при захвате. Копия оставлена в {key}")
 
-        result = run(replace(input_doc, original_file=working), overrides)
+        try:
+            result = run(
+                replace(
+                    input_doc,
+                    original_file=working,
+                    original_path=input_doc.original_path or source,
+                ),
+                overrides,
+            )
+        finally:
+            try:
+                if (
+                    working.exists()
+                    and digest(original) == checksum
+                    and digest(working) == checksum
+                ):
+                    working.unlink()
+            except OSError:
+                logger.warning(
+                    "Could not clean up ZIP work copy %s", key, exc_info=True
+                )
         document_id = None
         if result:
             document_id = result.get("document_id")

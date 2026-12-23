@@ -16,8 +16,10 @@ class Command(BaseCommand):
     help = "Initialize Paperless ESig RU custom fields and tags."
 
     def handle(self, *args, **options):
-        if paperless_version != (3, 5, 1):
-            raise CommandError("Paperless ESig RU requires Paperless-ngx 3.5.1.")
+        if paperless_version not in {(3, 5, 1), (3, 6, 3)}:
+            raise CommandError(
+                "Paperless ESig RU requires Paperless-ngx 3.5.1 or 3.6.3."
+            )
         try:
             version("paperless-esig")
         except PackageNotFoundError:

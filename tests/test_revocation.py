@@ -4,6 +4,7 @@ import subprocess
 from datetime import UTC, datetime, timedelta
 
 from asn1crypto import ocsp
+
 from paperless_esig.cms import certificate
 from paperless_esig.verify import Verifier
 

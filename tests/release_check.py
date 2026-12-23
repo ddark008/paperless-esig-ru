@@ -6,6 +6,7 @@ import json
 import secrets
 import subprocess
 import time
+import urllib.error
 import urllib.parse
 import urllib.request
 from pathlib import Path
@@ -13,7 +14,7 @@ from pathlib import Path
 parser = argparse.ArgumentParser()
 parser.add_argument("image")
 parser.add_argument("--platform", default="linux/amd64")
-parser.add_argument("--base", default="ghcr.io/paperless-ngx/paperless-ngx:3.5.1")
+parser.add_argument("--base", default="ghcr.io/paperless-ngx/paperless-ngx:3.6.3")
 args = parser.parse_args()
 
 prefix = f"esig-release-{secrets.token_hex(4)}"
@@ -32,7 +33,7 @@ env = {
     "PAPERLESS_ADMIN_PASSWORD": credentials["password"],
     "PAPERLESS_TASK_WORKERS": "1",
     "PAPERLESS_CONSUMER_RECURSIVE": "true",
-    "PAPERLESS_CONSUMER_POLLING": "10",
+    "PAPERLESS_CONSUMER_POLLING_INTERVAL": "10",
     "PAPERLESS_CONSUMER_DELETE_DUPLICATES": "true",
     "PAPERLESS_CONSUMER_IGNORE_DIRS": '["synthetic-direct"]',
 }
@@ -104,7 +105,7 @@ def api(path, body=None, content_type=None, *, raw=False):
     if content_type:
         headers["Content-Type"] = content_type
     request = urllib.request.Request(url + path, data=body, headers=headers)
-    with urllib.request.urlopen(request, timeout=10) as response:
+    with urllib.request.urlopen(request, timeout=60) as response:
         return response.read() if raw else json.load(response)
 
 
@@ -131,7 +132,10 @@ def authenticate():
             return api("/api/token/", urllib.parse.urlencode(credentials).encode())[
                 "token"
             ]
-        except (OSError, TimeoutError):
+        except urllib.error.HTTPError as exc:
+            if exc.code < 500:
+                raise
+        except OSError:
             if podman("inspect", app, "--format", "{{.State.Status}}") == "exited":
                 raise startup_error("Paperless exited before accepting requests")
             return None
@@ -234,6 +238,12 @@ try:
     signed, plain, other = [docs()[name] for name in ("signed", "plain", "other")]
     assert download(signed["id"], True) == base64.b64decode(fixtures["signed.zip"])
     assert download(signed["id"]) == base64.b64decode(fixtures["signed.pdf"])
+    wait_for(
+        lambda: any(
+            row["id"] == signed["id"]
+            for row in api("/api/documents/?query=synthetic")["results"]
+        )
+    )
     notes = api(f"/api/documents/{signed['id']}/notes/")
     report = json.loads(notes[0]["note"].split("\n--- JSON ---\n", 1)[1])
     assert report["summary"]["signature"] == "pass"

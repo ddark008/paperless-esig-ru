@@ -17,7 +17,7 @@ integration-test:
 
 PLATFORM ?= linux/amd64
 IMAGE ?= localhost/paperless-esig-ru:0.1.3
-PAPERLESS_BASE ?= ghcr.io/paperless-ngx/paperless-ngx:3.5.1
+PAPERLESS_BASE ?= ghcr.io/paperless-ngx/paperless-ngx:3.6.3
 
 release-test:
 	python3 tests/release_check.py "$(IMAGE)" --platform "$(PLATFORM)" --base "$(PAPERLESS_BASE)"

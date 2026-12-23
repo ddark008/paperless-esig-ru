@@ -8,11 +8,12 @@ from unittest.mock import patch
 from zipfile import ZipFile
 
 from django.conf import settings
+from django.db.models import Q
 from django.test import override_settings
 from documents import bulk_edit, consumer
 from documents.data_models import ConsumableDocument, DocumentSource
 from documents.parsers import ParseError
-from documents.serialisers import PostDocumentSerializer
+from documents.serialisers import DocumentVersionSerializer, PostDocumentSerializer
 from documents.signals import document_consumption_started
 from rest_framework.exceptions import ValidationError
 
@@ -153,6 +154,18 @@ def signed_source_cannot_be_merged():
         else:
             raise AssertionError("Merge let signed metadata through")
         session.add.assert_called_once_with(pdf_source.source_path)
+        with patch.object(bulk_edit.Document.objects, "filter") as history:
+            history.return_value.exists.return_value = True
+            try:
+                bulk_edit.merge([2], delete_originals=True)
+            except ValueError as error:
+                assert "истории версий" in str(error)
+            else:
+                raise AssertionError("Merge allowed deleting a historical ZIP")
+            history.assert_called_once_with(
+                Q(pk__in=[2]) | Q(root_document_id__in=[2]), mime_type="application/zip"
+            )
+            session.add.assert_called_once_with(pdf_source.source_path)
 
 
 def claimed_zip_survives_worker_failure():
@@ -170,7 +183,7 @@ def claimed_zip_survives_worker_failure():
         def worker(doc, overrides):
             assert doc.original_file.read_bytes() == original
             source.write_bytes(replacement)
-            doc.original_file.unlink()
+            assert doc.original_path == source
             raise RuntimeError("synthetic commit failure")
 
         task = SimpleNamespace(run=worker, request=SimpleNamespace(id="synthetic-task"))
@@ -190,6 +203,7 @@ def claimed_zip_survives_worker_failure():
                 raise AssertionError("Retry claimed a replacement")
         (kept,) = (inbox / HOLDING_DIR).glob("*/original")
         assert kept.read_bytes() == original
+        assert not (kept.parent / "work" / source.name).exists()
         assert source.read_bytes() == replacement
 
 
@@ -250,12 +264,13 @@ def oversized_zip_is_rejected_before_reading():
     upload = SimpleNamespace(
         size=MAX_ZIP + 1, file=HeaderOnly(b"PK\x03\x04"), name="synthetic.zip"
     )
-    try:
-        PostDocumentSerializer().validate_document(upload)
-    except ValidationError as error:
-        assert "128" in str(error)
-    else:
-        raise AssertionError("Oversized ZIP was accepted")
+    for serializer in (PostDocumentSerializer(), DocumentVersionSerializer()):
+        try:
+            serializer.validate_document(upload)
+        except ValidationError as error:
+            assert "128" in str(error)
+        else:
+            raise AssertionError("Oversized ZIP was accepted")
 
 
 def parser_requires_enabled_django_app():

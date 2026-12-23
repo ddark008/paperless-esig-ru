@@ -14,6 +14,7 @@ from pathlib import Path
 
 from asn1crypto import cms as asn1_cms
 from asn1crypto import crl, ocsp, pem, tsp
+
 from paperless_esig import __version__, cms
 from paperless_esig.bundle import MIB, BundleError, open_bundle
 from paperless_esig.network import FetchError, Network

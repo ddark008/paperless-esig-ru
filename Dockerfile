@@ -1,4 +1,4 @@
-ARG PAPERLESS_IMAGE=ghcr.io/paperless-ngx/paperless-ngx:3.5.1
+ARG PAPERLESS_IMAGE=ghcr.io/paperless-ngx/paperless-ngx:3.6.3
 FROM ${PAPERLESS_IMAGE} AS runtime
 USER root
 RUN sed -i 's|http://deb.debian.org|https://deb.debian.org|g' /etc/apt/sources.list.d/debian.sources && \

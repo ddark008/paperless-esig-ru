@@ -9,11 +9,15 @@ class ESigConfig(AppConfig):
 
     def ready(self):
         from django.conf import settings
+        from django.db.models import Q
         from documents import bulk_edit
         from documents.consumer import ConsumerPlugin
         from documents.data_models import DocumentMetadataOverrides
-        from documents.models import CustomField, Tag
-        from documents.serialisers import PostDocumentSerializer
+        from documents.models import CustomField, Document, Tag
+        from documents.serialisers import (
+            DocumentVersionSerializer,
+            PostDocumentSerializer,
+        )
         from documents.signals import (
             document_consumption_finished,
             document_consumption_started,
@@ -45,7 +49,7 @@ class ESigConfig(AppConfig):
                 )
             return validate_merge(documents, root_document_id)
 
-        # Paperless 3.5.1 calls this validator at the API and under the write lock.
+        # Paperless calls this validator at the API and under the write lock.
         bulk_edit.validate_merge_as_versions_state = validate_merge_with_esig
 
         merging = ContextVar("esig_merging", default=False)
@@ -54,10 +58,18 @@ class ESigConfig(AppConfig):
         from_document = DocumentMetadataOverrides.from_document
 
         @wraps(merge)
-        def merge_with_esig(*args, **kwargs):
+        def merge_with_esig(doc_ids, **kwargs):
+            # Paperless deletes every version of a selected root after merging.
+            if (
+                kwargs.get("delete_originals")
+                and Document.objects.filter(
+                    Q(pk__in=doc_ids) | Q(root_document_id__in=doc_ids), mime_type=ZIP
+                ).exists()
+            ):
+                raise ValueError("Нельзя удалить ZIP из истории версий при объединении")
             token = merging.set(True)
             try:
-                return merge(*args, **kwargs)
+                return merge(doc_ids, **kwargs)
             finally:
                 merging.reset(token)
 
@@ -106,6 +118,10 @@ class ESigConfig(AppConfig):
             return validate_upload(serializer, document)
 
         PostDocumentSerializer.validate_document = validate_zip_upload
+        # Paperless binds this method before Django calls ready().
+        DocumentVersionSerializer.validate_document = (
+            PostDocumentSerializer().validate_document
+        )
         settings.CONSUMER_IGNORE_DIRS = [*settings.CONSUMER_IGNORE_DIRS, HOLDING_DIR]
         consume_file.run = protect_consume_task(consume_file)
         ConsumerPlugin.run_pre_consume_script = protect_pre_consume_source(

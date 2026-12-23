@@ -200,6 +200,7 @@ def test_pinned_certificate_chain_without_revocation_evidence(tmp_path, monkeypa
     from datetime import UTC, datetime
 
     from asn1crypto import cms as asn1_cms
+
     from paperless_esig.cms import certificate, fingerprint
     from paperless_esig.verify import Verifier
 
