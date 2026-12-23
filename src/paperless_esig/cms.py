@@ -121,7 +121,9 @@ def ess_status(signer, cert, openssl) -> tuple[str, str]:
     issuer = reference["issuer_serial"]
     if issuer.native is not None:
         names = [
-            n.chosen.dump() for n in issuer["issuer"] if n.name == "directory_name"
+            n.chosen.untag().dump()
+            for n in issuer["issuer"]
+            if n.name == "directory_name"
         ]
         if (
             issuer["serial_number"].native != cert.serial_number

@@ -6,6 +6,7 @@ import os
 import subprocess
 import sys
 from datetime import datetime
+from functools import wraps
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
@@ -17,6 +18,7 @@ from documents.parsers import ParseError
 from documents.signals.handlers import add_to_index
 from filelock import FileLock
 
+from paperless_esig.bundle import digest
 from paperless_esig.parser import ZIP
 from paperless_esig.verify import REPORT_PREFIX, ReportTooLarge, render_note
 
@@ -134,6 +136,31 @@ def on_started(sender, filename, **kwargs):
     # Paperless removes this private working directory after each import.
     with report_path(filename).open("x", encoding="utf-8") as stream:
         stream.write(note)
+
+
+def protect_pre_consume_source(run_script):
+    @wraps(run_script)
+    def checked(consumer):
+        if (
+            not settings.PRE_CONSUME_SCRIPT
+            or not report_path(consumer.working_copy).is_file()
+        ):
+            return run_script(consumer)
+
+        source = Path(consumer.input_doc.original_file)
+        before = digest(source)
+        result = run_script(consumer)
+        try:
+            after = digest(source)
+        except OSError as error:
+            raise ParseError(
+                "Скрипт импорта удалил или переместил исходный ZIP"
+            ) from error
+        if after != before:
+            raise ParseError("Скрипт импорта изменил исходный ZIP")
+        return result
+
+    return checked
 
 
 def signed_version(document):

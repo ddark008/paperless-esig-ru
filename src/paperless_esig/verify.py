@@ -102,7 +102,11 @@ class Verifier:
         self.now = now
         self.deadline = time.monotonic() + 90
         self.crypto = OpenSSL(directory, self.deadline)
-        self.network = Network(directory, self.deadline)
+        self.network = Network(
+            directory,
+            self.deadline,
+            enabled=os.environ.get("PAPERLESS_ESIG_NETWORK") == "1",
+        )
         self.roots = {
             cms.fingerprint(c): (c, source)
             for c, source in (load_roots() if roots is None else roots)
@@ -116,7 +120,7 @@ class Verifier:
             self.pem_cache[key] = self.crypto.write(cms.cert_pem(cert), ".pem")
         return self.pem_cache[key]
 
-    def chain(self, leaf, provided, when):
+    def chain(self, leaf, provided, when, *, purpose="any"):
         candidates = {
             cms.fingerprint(c): c
             for c in [leaf, *provided, *(r[0] for r in self.roots.values())]
@@ -142,7 +146,7 @@ class Verifier:
                     ):
                         failed = failed or state("unknown", "ROOT_OUTSIDE_VALIDITY")
                         continue
-                    key = ids, when.isoformat()
+                    key = ids, when.isoformat(), purpose
                     if key not in self.chain_cache:
                         arguments = [
                             "verify",
@@ -151,7 +155,8 @@ class Verifier:
                             "-no-CApath",
                             "-no-CAstore",
                             "-purpose",
-                            "any",
+                            purpose,
+                            "-show_chain",
                             "-attime",
                             str(int(when.timestamp())),
                         ]
@@ -173,6 +178,14 @@ class Verifier:
                         self.chain_cache[key] = self.crypto.run(arguments)
                     result = self.chain_cache[key]
                     if result.ok:
+                        # Only the certificates in path were available to OpenSSL.
+                        if len(re.findall(rb"(?m)^depth=\d+:", result.out)) != len(
+                            path
+                        ):
+                            failed = failed or state(
+                                "unknown", "CHAIN_PATH_UNCONFIRMED"
+                            )
+                            continue
                         usage = leaf.key_usage_value
                         if leaf.ca or (
                             usage is not None
@@ -184,10 +197,10 @@ class Verifier:
                             return state("fail", "CERTIFICATE_USAGE_INVALID"), path
                         return state("pass", "CHAIN_TRUSTED"), path
                     code = re.search(rb"error (\d+) at \d+ depth", result.err)
-                    if code and int(code[1]) in {
+                    if code and int(code[1]) in {9, 10}:
+                        failed = state("fail", "CERTIFICATE_TIME_INVALID")
+                    elif code and int(code[1]) in {
                         7,
-                        9,
-                        10,
                         24,
                         25,
                         26,
@@ -297,10 +310,25 @@ class Verifier:
                 raise ValueError("CRL_UNTRUSTED")
             status = "pass"
             for revoked in body["revoked_certificates"]:
-                if revoked["user_certificate"].native == cert.serial_number:
-                    if revoked["revocation_date"].native <= when:
-                        status = "fail"
-                    break
+                if revoked["user_certificate"].native != cert.serial_number:
+                    continue
+                for extension in revoked["crl_entry_extensions"]:
+                    name = extension["extn_id"].native
+                    if (
+                        name == "certificate_issuer"
+                        or (
+                            extension["critical"].native
+                            and name not in {"crl_reason", "invalidity_date"}
+                        )
+                        or (
+                            name == "crl_reason"
+                            and extension["extn_value"].parsed.native
+                            == "remove_from_crl"
+                        )
+                    ):
+                        raise ValueError("CRL_ENTRY_UNSUPPORTED")
+                if revoked["revocation_date"].native <= when:
+                    status = "fail"
             evidence.update(
                 state(status, "REVOKED" if status == "fail" else "NOT_REVOKED")
             )
@@ -353,11 +381,12 @@ class Verifier:
                 answer["this_update"].native,
                 answer["next_update"].native,
             )
+            produced_at = response["produced_at"].native
             if (
                 next_update is None
                 or not this_update <= when <= next_update
-                or this_update > self.now + FUTURE_SKEW
-                or response["produced_at"].native > self.now + FUTURE_SKEW
+                or not this_update <= produced_at <= next_update
+                or produced_at > self.now + FUTURE_SKEW
             ):
                 raise ValueError("OCSP_TIME_UNAVAILABLE")
             if any(
@@ -388,7 +417,7 @@ class Verifier:
                     str(untrusted),
                     "-no_nonce",
                     "-attime",
-                    str(int(when.timestamp())),
+                    str(int(produced_at.timestamp())),
                 ]
             )
             if not checked.ok or b"Response verify OK" not in checked.err:
@@ -404,7 +433,7 @@ class Verifier:
                     "source": provenance["url"],
                     "this_update": this_update.isoformat(),
                     "next_update": next_update.isoformat(),
-                    "produced_at": response["produced_at"].native.isoformat(),
+                    "produced_at": produced_at.isoformat(),
                     "sha256": hashlib.sha256(reply_path.read_bytes()).hexdigest(),
                     **state(
                         status,
@@ -481,18 +510,44 @@ class Verifier:
             ]
             if len(signers) != 1:
                 raise TypeError("TIMESTAMP_UNSUPPORTED")
-            tsa = cms.signer_certificate(signers[0], embedded)
+            timestamp_signer = signers[0]
+            if timestamp_signer["sid"].name != "issuer_and_serial_number":
+                raise ValueError("TIMESTAMP_SIGNER_UNSUPPORTED")
+            tsa = cms.signer_certificate(timestamp_signer, embedded)
             if tsa is None:
                 raise ValueError("TIMESTAMP_CERTIFICATE_MISSING")
-            trusted, path = self.chain(tsa, embedded + certs, when)
+            trusted, path = self.chain(
+                tsa, embedded + certs, when, purpose="timestampsign"
+            )
             if trusted["status"] != "pass":
                 raise ValueError("TIMESTAMP_UNTRUSTED")
+            intermediates = path[1:-1]
+            # OpenSSL searches -untrusted first. A different serial excludes a match.
+            if any(cert.serial_number == tsa.serial_number for cert in intermediates):
+                return None, state("unknown", "TIMESTAMP_SIGNER_AMBIGUOUS")
+            ess, _ = cms.ess_status(timestamp_signer, tsa, self.crypto)
+            if ess != "pass":
+                raise ValueError("TIMESTAMP_ESS_UNCONFIRMED")
+            signed = token["content"]
+            before = (
+                signed["encap_content_info"]["content"].contents,
+                timestamp_signer.dump(),
+            )
+            signed["certificates"] = [tsa]
+            restricted = token.dump()
+            encoded = asn1_cms.ContentInfo.load(restricted, strict=True)["content"]
+            after = (
+                encoded["encap_content_info"]["content"].contents,
+                encoded["signer_infos"][0].dump(),
+            )
+            if before != after:
+                raise ValueError("TIMESTAMP_SIGNED_CONTENT_CHANGED")
             args = [
                 "ts",
                 "-verify",
                 "-token_in",
                 "-in",
-                str(self.crypto.write(token.dump())),
+                str(self.crypto.write(restricted)),
                 "-data",
                 str(self.crypto.write(signer["signature"].native)),
                 "-CAfile",
@@ -500,20 +555,22 @@ class Verifier:
                 "-attime",
                 str(int(when.timestamp())),
             ]
-            if len(path) > 1:
+            if intermediates:
                 args.extend(
                     [
                         "-untrusted",
                         str(
                             self.crypto.write(
-                                b"".join(cms.cert_pem(c) for c in path[:-1]), ".pem"
+                                b"".join(cms.cert_pem(c) for c in intermediates), ".pem"
                             )
                         ),
                     ]
                 )
             checked = self.crypto.run(args)
+            if not checked.ok:
+                raise ValueError("TIMESTAMP_NOT_CONFIRMED")
             revoked, evidence = self.revocation(path, when)
-            if not checked.ok or revoked["status"] != "pass":
+            if revoked["status"] != "pass":
                 raise ValueError("TIMESTAMP_NOT_CONFIRMED")
             return when, {
                 "status": "pass",
@@ -589,6 +646,9 @@ class Verifier:
                             "-verify",
                             "-binary",
                             "-noverify",
+                            "-nointern",
+                            "-certfile",
+                            str(self.cert_file(cert)),
                             "-inform",
                             "DER",
                             "-in",
@@ -599,12 +659,25 @@ class Verifier:
                             os.devnull,
                         ]
                     )
-                    row["signature"] = state(*signature_status(checked))
-                    if row["signature"]["status"] == "pass":
-                        ess, profile = cms.ess_status(signer, cert, self.crypto)
-                        row["profile"] = profile
-                        if ess != "pass":
-                            row["signature"] = state(ess, profile)
+                    status, reason = signature_status(checked)
+                    if status == "pass":
+                        try:
+                            ess, profile = cms.ess_status(signer, cert, self.crypto)
+                        except CryptoError as error:
+                            status, reason = "unknown", str(error)
+                        except (
+                            ValueError,
+                            TypeError,
+                            KeyError,
+                            IndexError,
+                            RecursionError,
+                        ):
+                            status, reason = "unknown", "ESS_UNREADABLE"
+                        else:
+                            row["profile"] = profile
+                            if ess != "pass":
+                                status, reason = ess, profile
+                    row["signature"] = state(status, reason)
                 timestamp, timestamp_info = self.timestamp(signer, certs)
                 declared = cms.signing_time(signer)
                 when = timestamp or (
@@ -638,6 +711,11 @@ class Verifier:
                         ):
                             trusted = state("unknown", "PURPOSE_UNSUPPORTED")
                             break
+                if (
+                    row["time_basis"] == "claimed"
+                    and trusted["reason"] == "CERTIFICATE_TIME_INVALID"
+                ):
+                    trusted = state("unknown", "CERTIFICATE_TIME_UNCONFIRMED")
                 row["certificate"] = trusted
                 row["extended_key_usage"] = (
                     cert.extended_key_usage_value.native

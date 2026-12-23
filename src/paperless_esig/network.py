@@ -63,6 +63,7 @@ def public_address(value: str) -> bool:
         and not address.is_unspecified
         and not address.is_loopback
         and not address.is_link_local
+        and not (isinstance(address, ipaddress.IPv6Address) and address.is_site_local)
         and not (isinstance(address, ipaddress.IPv6Address) and address.ipv4_mapped)
         and not any(address in network for network in TRANSITION_NETWORKS)
     )
@@ -170,7 +171,8 @@ def request(
 
 
 class Network:
-    def __init__(self, directory: Path, deadline: float):
+    def __init__(self, directory: Path, deadline: float, *, enabled=True):
+        self.enabled = enabled
         self.directory = directory
         self.deadline = deadline
         self.requests = 0
@@ -178,6 +180,8 @@ class Network:
         self.cache = {}
 
     def fetch(self, url: str, limit: int, body: bytes | None = None):
+        if not self.enabled:
+            raise FetchError("NETWORK_DISABLED")
         method = "POST" if body is not None else "GET"
         key = (url, method, hashlib.sha256(body or b"").hexdigest())
         if key in self.cache:
