@@ -3,8 +3,10 @@
 import argparse
 import base64
 import json
+import os
 import secrets
 import subprocess
+import sys
 import time
 import urllib.error
 import urllib.parse
@@ -53,8 +55,9 @@ def podman(*cmd, stdin=None, check=True):
     ).strip()
 
 
-def create_data_volume(name):
-    # Podman 4 on Ubuntu can leave a fresh named volume root-owned with :U.
+def create_data_volume(name, folder):
+    # Initialise the real mount path so Podman copies subdirectories before chown.
+    target = f"/usr/src/paperless/{folder}"
     podman("volume", "create", name)
     podman(
         "run",
@@ -62,12 +65,13 @@ def create_data_volume(name):
         "--network",
         "none",
         "-v",
-        f"{name}:/test-data",
+        f"{name}:{target}",
         "--entrypoint",
         "chown",
         args.image,
+        "-R",
         "1040:1040",
-        "/test-data",
+        target,
     )
 
 
@@ -117,12 +121,19 @@ def start(image, extension):
         *(["-v", f"{trust}:{fixtures['roots_path']}:ro"] if extension else []),
         image,
     )
+    # Rootful Linux can reach the internal bridge without host port forwarding.
+    if sys.platform == "linux" and os.geteuid() == 0:
+        settings = json.loads(
+            podman("inspect", app, "--format", "{{json .NetworkSettings.Networks}}")
+        )
+        return f"http://{settings[network]['IPAddress']}:8000"
     port = podman("port", app, "8000/tcp").rsplit(":", 1)[1]
     return f"http://127.0.0.1:{port}"
 
 
 def api(path, body=None, content_type=None, *, raw=False):
     headers = {"Authorization": f"Token {token}"} if token else {}
+    headers["Host"] = "127.0.0.1"
     if content_type:
         headers["Content-Type"] = content_type
     request = urllib.request.Request(url + path, data=body, headers=headers)
@@ -148,15 +159,20 @@ def startup_error(reason):
 
 
 def authenticate():
+    last_error = None
+
     def login():
+        nonlocal last_error
         try:
             return api("/api/token/", urllib.parse.urlencode(credentials).encode())[
                 "token"
             ]
         except urllib.error.HTTPError as exc:
+            last_error = exc.code
             if exc.code < 500:
                 raise
-        except OSError:
+        except OSError as exc:
+            last_error = str(exc)
             if podman("inspect", app, "--format", "{{.State.Status}}") == "exited":
                 raise startup_error("Paperless exited before accepting requests")
             return None
@@ -164,7 +180,7 @@ def authenticate():
     try:
         return wait_for(login, seconds=360)
     except TimeoutError as exc:
-        raise startup_error(str(exc)) from exc
+        raise startup_error(f"{exc} ({last_error})") from exc
 
 
 def task_status(task_id):
@@ -226,8 +242,8 @@ try:
     )
     podman("network", "create", "--internal", network)
     podman("volume", "create", trust)
-    for volume in volumes.values():
-        create_data_volume(volume)
+    for name, volume in volumes.items():
+        create_data_volume(volume, name)
     podman(
         "run",
         "-d",
@@ -357,7 +373,7 @@ try:
     for name, old in volumes.items():
         new = old + "-restored"
         all_volumes.append(new)
-        create_data_volume(new)
+        create_data_volume(new, name)
         podman(
             "run",
             "--rm",
