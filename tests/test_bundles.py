@@ -1728,7 +1728,9 @@ def test_download_uses_pinned_ip_and_tls(monkeypatch):
     client.return_value.request.assert_called_once()
 
 
-@pytest.mark.parametrize("path", ["//ambiguous", "/%2e%2e/list", "/a%2fb", "/a%5cb"])
+@pytest.mark.parametrize(
+    "path", ["//ambiguous", "/%2e%2e/list", "/a%2fb", "/a%5cb", "/a%0", "/?q=%xy"]
+)
 def test_child_rejects_ambiguous_path_and_cleans_up(tmp_path, path):
     from paperless_esig.network import FetchError, Network
 

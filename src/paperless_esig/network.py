@@ -9,6 +9,7 @@ import ipaddress
 import json
 import os
 import queue
+import re
 import socket
 import ssl
 import subprocess
@@ -34,7 +35,6 @@ def destination(url: str):
         or not parsed.hostname
         or parsed.username is not None
         or parsed.password is not None
-        or parsed.path.startswith("//")
         or "\\" in url
         or parsed.fragment
         or "%" in parsed.hostname
@@ -46,7 +46,21 @@ def destination(url: str):
         if decoded in {".", ".."} or "/" in decoded or "\\" in decoded:
             raise FetchError("URL_FORBIDDEN")
     host = parsed.hostname.encode("idna").decode("ascii")
-    return parsed, host, parsed.port or (443 if parsed.scheme == "https" else 80)
+    # Only origin-form request targets with complete percent escapes.
+    safe = "/%:@!$&'()*+,;="
+    target = "/" + quote(parsed.path.removeprefix("/"), safe=safe)
+    if parsed.query:
+        target += "?" + quote(parsed.query, safe=safe + "?")
+    if not re.fullmatch(
+        r"/(?!/)(?:[a-zA-Z0-9._~:/?@!$&'()*+,;=-]|%[0-9A-Fa-f]{2})*", target
+    ):
+        raise FetchError("URL_FORBIDDEN")
+    return (
+        parsed,
+        host,
+        parsed.port or (443 if parsed.scheme == "https" else 80),
+        target,
+    )
 
 
 TRANSITION_NETWORKS = tuple(
@@ -106,7 +120,7 @@ def request(
             if requests >= allowance:
                 raise FetchError("NETWORK_BUDGET")
             requests += 1
-            parsed, host, port = destination(url)
+            parsed, host, port, target = destination(url)
             family, kind, proto, _, address = resolve(host, port)
             connection = http.client.HTTPConnection(address[0], port, timeout=3)
             connection.sock = socket.socket(family, kind, proto)
@@ -130,11 +144,6 @@ def request(
                 }
                 if method == "POST":
                     headers["Content-Type"] = "application/ocsp-request"
-                # Preserve existing escapes and query separators in signed URLs.
-                safe = "/%:@!$&'()*+,;="
-                target = "/" + quote(parsed.path.removeprefix("/"), safe=safe)
-                if parsed.query:
-                    target += "?" + quote(parsed.query, safe=safe + "?")
                 connection.request(
                     method,
                     target,
