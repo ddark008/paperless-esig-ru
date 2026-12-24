@@ -401,6 +401,7 @@ def assert_verifier_requests(tmp_path, path, root, monkeypatch):
     """Run real CMS verification and capture HTTP requests before any socket I/O."""
     import base64
     import json
+    import os
     from unittest.mock import Mock
 
     from paperless_esig import network, verify
@@ -424,14 +425,16 @@ def assert_verifier_requests(tmp_path, path, root, monkeypatch):
             )
             ctx.setattr(network.socket, "socket", lambda *args: sock)
             ctx.setattr(network.http.client, "HTTPConnection", lambda *args, **kw: http)
-            result = network.request(
-                payload["url"],
-                payload["method"],
-                base64.b64decode(payload["body"]),
-                Path(payload["output"]),
-                payload["limit"],
-                payload["allowance"],
-            )
+            assert kwargs["pass_fds"] == (payload["fd"],)
+            with os.fdopen(payload["fd"], "wb", closefd=False) as output:
+                result = network.request(
+                    payload["url"],
+                    payload["method"],
+                    base64.b64decode(payload["body"]),
+                    output,
+                    payload["limit"],
+                    payload["allowance"],
+                )
         http.request.assert_called_once()
         sent.append(http.request.call_args)
         return subprocess.CompletedProcess(args, 0, json.dumps(result).encode())
@@ -1680,3 +1683,52 @@ def test_attribute_matrix_with_real_signatures(tmp_path, monkeypatch):
             assert changed["tag"] == "ЭП: ошибка"
     data["content"]["signer_infos"] = []
     assert evaluate("empty", data.dump())["tag"] == "ЭП: не удалось проверить"
+
+
+def test_download_uses_pinned_ip_and_tls(monkeypatch):
+    import io
+    import ssl
+    from unittest.mock import Mock
+
+    from paperless_esig import network
+
+    ip = "8.8.8.8"
+    sock = Mock()
+    sock.getpeername.return_value = (ip, 443)
+    monkeypatch.setattr(
+        network.socket, "getaddrinfo", lambda *a, **kw: [(2, 1, 6, "", (ip, 443))]
+    )
+    monkeypatch.setattr(network.socket, "socket", lambda *a: sock)
+    context = Mock()
+    monkeypatch.setattr(ssl, "create_default_context", lambda: context)
+    client = Mock()
+    monkeypatch.setattr(network.http.client, "HTTPConnection", client)
+    response = client.return_value.getresponse.return_value
+    response.status = 200
+    response.getheader.side_effect = lambda name, default=None: default
+    response.read.side_effect = [b"ok", b""]
+    output = io.BytesIO()
+    url = "https://synthetic.invalid/list?q=1"
+    assert network.request(url, "GET", b"", output, 2, 1)["bytes"] == 2
+    assert output.getvalue() == b"ok"
+    client.assert_called_once_with(ip, 443, timeout=3)
+    sock.connect.assert_called_once_with((ip, 443))
+    assert context.minimum_version == ssl.TLSVersion.TLSv1_2
+    context.wrap_socket.assert_called_once_with(
+        sock, server_hostname="synthetic.invalid"
+    )
+    assert client.return_value.request.call_args.args == ("GET", "/list?q=1")
+    sock.getpeername.return_value = ("1.1.1.1", 443)
+    assert (
+        network.request(url, "GET", b"", output, 2, 1)["error"] == "ADDRESS_FORBIDDEN"
+    )
+    client.return_value.request.assert_called_once()
+
+
+def test_child_rejects_ambiguous_path_and_cleans_up(tmp_path):
+    from paperless_esig.network import FetchError, Network
+
+    network = Network(tmp_path, float("inf"))
+    with pytest.raises(FetchError, match="URL_FORBIDDEN"):
+        network.fetch("https://synthetic.invalid//ambiguous", 100)
+    assert not list(tmp_path.iterdir())

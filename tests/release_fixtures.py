@@ -5,7 +5,6 @@ import hashlib
 import json
 import shutil
 import subprocess
-import sys
 from importlib.resources import files
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -80,7 +79,7 @@ with TemporaryDirectory() as directory:
     # Only the disposable test volume gets the synthetic CA. Never export its key.
     load_roots()
     installed = files("paperless_esig") / "roots"
-    roots = Path(sys.argv[1])
+    roots = Path("/test-roots")
     for cert in installed.glob("*.cer"):
         shutil.copyfile(cert, roots / cert.name)
     manifest = json.loads((installed / "manifest.json").read_text())

@@ -13,9 +13,11 @@ import socket
 import ssl
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 from pathlib import Path
+from typing import BinaryIO
 from urllib.parse import urljoin, urlsplit
 
 
@@ -32,6 +34,8 @@ def destination(url: str):
         or not parsed.hostname
         or parsed.username is not None
         or parsed.password is not None
+        or parsed.path.startswith("//")
+        or "\\" in url
         or parsed.fragment
         or "%" in parsed.hostname
         or parsed.port not in {None, 80 if parsed.scheme == "http" else 443}
@@ -89,7 +93,7 @@ def resolve(host: str, port: int):
 
 
 def request(
-    url: str, method: str, body: bytes, output: Path, limit: int, allowance: int
+    url: str, method: str, body: bytes, output: BinaryIO, limit: int, allowance: int
 ):
     requests = 0
     received = 0
@@ -100,15 +104,18 @@ def request(
             requests += 1
             parsed, host, port = destination(url)
             family, kind, proto, _, address = resolve(host, port)
-            connection = http.client.HTTPConnection(host, port, timeout=3)
+            connection = http.client.HTTPConnection(address[0], port, timeout=3)
             connection.sock = socket.socket(family, kind, proto)
             connection.sock.settimeout(3)
             try:
                 connection.sock.connect(address)
-                if not public_address(connection.sock.getpeername()[0]):
+                peer = connection.sock.getpeername()[0]
+                if peer != address[0] or not public_address(peer):
                     raise FetchError("ADDRESS_FORBIDDEN")
                 if parsed.scheme == "https":
-                    connection.sock = ssl.create_default_context().wrap_socket(
+                    context = ssl.create_default_context()
+                    context.minimum_version = ssl.TLSVersion.TLSv1_2
+                    connection.sock = context.wrap_socket(
                         connection.sock, server_hostname=host
                     )
                 connection.sock.settimeout(5)
@@ -121,7 +128,9 @@ def request(
                     headers["Content-Type"] = "application/ocsp-request"
                 connection.request(
                     method,
-                    (parsed.path or "/") + ("?" + parsed.query if parsed.query else ""),
+                    "/"
+                    + parsed.path.removeprefix("/")
+                    + ("?" + parsed.query if parsed.query else ""),
                     body=body if method == "POST" else None,
                     headers=headers,
                 )
@@ -149,20 +158,16 @@ def request(
                     and int(response.getheader("Content-Length")) > limit
                 ):
                     raise FetchError("RESPONSE_LIMIT")
-                with os.fdopen(
-                    os.open(output, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600), "wb"
-                ) as stream:
-                    while chunk := response.read(65536):
-                        received += len(chunk)
-                        if received > limit:
-                            raise FetchError("RESPONSE_LIMIT")
-                        stream.write(chunk)
+                while chunk := response.read(65536):
+                    received += len(chunk)
+                    if received > limit:
+                        raise FetchError("RESPONSE_LIMIT")
+                    output.write(chunk)
                 return {"url": url, "requests": requests, "bytes": received}
             finally:
                 connection.close()
         raise FetchError("REDIRECT_FORBIDDEN")
     except (OSError, http.client.HTTPException, ValueError) as error:
-        output.unlink(missing_ok=True)
         return {
             "error": str(error) if isinstance(error, FetchError) else "NETWORK_ERROR",
             "requests": requests,
@@ -188,22 +193,23 @@ class Network:
             return self.cache[key]
         if self.requests >= 16 or self.bytes >= 64 * 1024 * 1024:
             raise FetchError("NETWORK_BUDGET")
-        output = self.directory / f"download-{len(self.cache)}-{self.requests}"
         payload = {
             "url": url,
             "method": method,
             "body": base64.b64encode(body or b"").decode(),
-            "output": str(output),
             "limit": min(limit, 64 * 1024 * 1024 - self.bytes),
             "allowance": 16 - self.requests,
         }
         remaining = min(10, self.deadline - time.monotonic())
         if remaining <= 0:
             raise FetchError("CHECK_TIMEOUT")
+        fd, name = tempfile.mkstemp(dir=self.directory, prefix="download-")
+        output = Path(name)
         try:
             result = subprocess.run(
                 [sys.executable, "-m", "paperless_esig.network"],
-                input=json.dumps(payload).encode(),
+                input=json.dumps(dict(payload, fd=fd)).encode(),
+                pass_fds=(fd,),
                 capture_output=True,
                 timeout=remaining,
                 check=True,
@@ -221,27 +227,27 @@ class Network:
             # The child may have followed two redirects and read up to its byte limit.
             self.requests += min(3, payload["allowance"])
             self.bytes += payload["limit"]
-            output.unlink(missing_ok=True)
             raise FetchError("REQUEST_TIMEOUT") from error
         except (subprocess.SubprocessError, ValueError, KeyError) as error:
             if isinstance(error, FetchError):
                 raise
             self.requests = 16
-            output.unlink(missing_ok=True)
             raise FetchError("NETWORK_ERROR") from error
+        finally:
+            os.close(fd)
+            if key not in self.cache:
+                output.unlink(missing_ok=True)
 
 
 if __name__ == "__main__":
     data = json.load(sys.stdin)
-    print(
-        json.dumps(
-            request(
-                data["url"],
-                data["method"],
-                base64.b64decode(data["body"]),
-                Path(data["output"]),
-                data["limit"],
-                data["allowance"],
-            )
+    with os.fdopen(data["fd"], "wb") as output:
+        info = request(
+            data["url"],
+            data["method"],
+            base64.b64decode(data["body"]),
+            output,
+            data["limit"],
+            data["allowance"],
         )
-    )
+    print(json.dumps(info))

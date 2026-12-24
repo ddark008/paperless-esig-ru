@@ -268,7 +268,6 @@ try:
             "python3",
             args.image,
             "-",
-            "/test-roots",
             stdin=Path(__file__).with_name("release_fixtures.py").read_text(),
         )
     )
