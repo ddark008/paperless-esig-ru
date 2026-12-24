@@ -11,10 +11,13 @@ from documents.data_models import ConsumableDocument, DocumentSource
 from documents.models import Document
 from documents.tasks import consume_file
 
+from paperless_esig.integration import reconcile, verify_evidence
+
 source = Path(settings.CONSUMPTION_DIR) / "synthetic-direct" / "rollback.zip"
 source.parent.mkdir(exist_ok=True)
 original = b64decode(payload)  # noqa: F821 - provided by release_check.py
 source.write_bytes(original)
+before = set(reconcile())
 commit = connection._commit
 
 
@@ -36,6 +39,8 @@ with patch.object(connection, "_commit", side_effect=fail_zip_commit):
     )
     assert result.failed() and "synthetic commit failure" in str(result.result)
 assert not Document.objects.filter(title="rollback").exists()
+orphans = set(reconcile()) - before
+assert len(orphans) == 1
 holding = source.parent.parent / ".paperless-esig"
 assert any(path.read_bytes() == original for path in holding.glob("*/original"))
 retained = next(
@@ -52,3 +57,6 @@ result = consume_file.apply(
 )
 restored = Document.objects.get(pk=result.result["document_id"])
 assert restored.title == "recovered" and restored.source_path.read_bytes() == original
+
+assert verify_evidence(restored) not in orphans
+assert set(reconcile()) - before == orphans

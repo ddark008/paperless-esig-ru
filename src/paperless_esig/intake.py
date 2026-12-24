@@ -16,6 +16,7 @@ from documents.models import Document
 from documents.parsers import ParseError
 
 from paperless_esig.bundle import MAX_ZIP, digest
+from paperless_esig.integration import check_duplicate
 from paperless_esig.parser import ZIP
 
 HOLDING_DIR = ".paperless-esig"
@@ -29,10 +30,10 @@ def protect_consume_task(task):
     def protected(input_doc, overrides=None):
         source = input_doc.original_file
         inbox = Path(settings.CONSUMPTION_DIR).resolve()
-        if (
-            input_doc.source != DocumentSource.ConsumeFolder
-            or input_doc.mime_type != ZIP
-        ):
+        if input_doc.mime_type != ZIP:
+            return run(input_doc, overrides)
+        if input_doc.source != DocumentSource.ConsumeFolder:
+            check_duplicate(digest(source))
             return run(input_doc, overrides)
         holding = inbox / HOLDING_DIR
         if not source.is_relative_to(inbox) or source.is_relative_to(holding):
@@ -84,6 +85,7 @@ def protect_consume_task(task):
             raise ParseError(f"ZIP изменился при захвате. Копия оставлена в {key}")
 
         try:
+            check_duplicate(checksum)
             result = run(
                 replace(
                     input_doc,

@@ -20,6 +20,8 @@ args = parser.parse_args()
 prefix = f"esig-release-{secrets.token_hex(4)}"
 app, redis, network = [f"{prefix}-{suffix}" for suffix in ("app", "redis", "net")]
 volumes = {name: f"{prefix}-{name}" for name in ("consume", "data", "media")}
+trust = prefix + "-roots"
+all_volumes = [*volumes.values(), trust]
 mounts = [
     arg
     for name, volume in volumes.items()
@@ -94,6 +96,7 @@ def start(image, extension):
         "127.0.0.1::8000",
         *mounts,
         *app_env(extension),
+        *(["-v", f"{trust}:{fixtures['roots_path']}:ro"] if extension else []),
         image,
     )
     port = podman("port", app, "8000/tcp").rsplit(":", 1)[1]
@@ -204,7 +207,7 @@ try:
         == args.platform
     )
     podman("network", "create", "--internal", network)
-    for volume in volumes.values():
+    for volume in all_volumes:
         podman("volume", "create", volume)
     podman(
         "run",
@@ -224,10 +227,13 @@ try:
             "--network",
             "none",
             "-i",
+            "-v",
+            f"{trust}:/test-roots",
             "--entrypoint",
             "python3",
             args.image,
             "-",
+            "/test-roots",
             stdin=Path(__file__).with_name("release_fixtures.py").read_text(),
         )
     )
@@ -246,7 +252,15 @@ try:
     )
     notes = api(f"/api/documents/{signed['id']}/notes/")
     report = json.loads(notes[0]["note"].split("\n--- JSON ---\n", 1)[1])
+    assert report["version"] == "0.2.0"
     assert report["summary"]["signature"] == "pass"
+    assert (
+        "Отсутствует обязательная привязка к сертификату (ESS)"
+        in notes[0]["note"].split("\n--- JSON ---")[0]
+    )
+    tags = {tag["name"]: tag for tag in api("/api/tags/?page_size=100")["results"]}
+    assert tags["ЭП: проверена локально"]["color"].lower() == "#ffda44"
+    assert signed["tags"] == [tags["ЭП: ошибка"]["id"]]  # Synthetic CMS has no ESS.
     assert len(signed["custom_fields"]) == 4 and len(signed["tags"]) == 1
     assert (
         merge([signed["id"], plain["id"]], archive_fallback=True, delete_originals=True)
@@ -276,6 +290,24 @@ try:
             "from django.conf import settings; print(any((settings.CONSUMPTION_DIR / '.paperless-esig').glob('*/complete')))"
         ).endswith("True")
     )
+    folder_doc = docs()["folder"]
+    assert folder_doc["tags"] == [tags["ЭП: проверена локально"]["id"]]
+    assert len(folder_doc["custom_fields"]) == 4
+    yellow_note = api(f"/api/documents/{folder_doc['id']}/notes/")[0]["note"]
+    yellow = json.loads(yellow_note.split("\n--- JSON ---\n", 1)[1])
+    assert yellow["tag"] == "ЭП: проверена локально"
+    assert yellow["summary"] == {
+        "signature": "pass",
+        "binding": "pass",
+        "attributes": "pass",
+        "certificate": "unknown",
+        "revocation": "unknown",
+    }
+    (signer,) = yellow["signers"]
+    assert signer["profile"] == "CAdES-BES"
+    assert signer["algorithm"] in ("1.2.643.7.1.1.1.1", "1.2.643.7.1.1.3.2")
+    assert signer["current"]["root_source"] == "synthetic"
+    print("GOST CAdES-BES, synthetic chain and yellow card passed", flush=True)
     assert download(docs()["folder"]["id"], True) == base64.b64decode(
         fixtures["folder.zip"]
     )
@@ -299,6 +331,79 @@ try:
     manage(f"payload = {fixtures['rollback.zip']!r}\n" + rollback)
     print("Failed SQLite commit retained the claimed original", flush=True)
 
+    # Quiesce SQLite and media together. Exercise a fresh volume for each.
+    podman("stop", app)
+    podman("rm", app)
+    mounts.clear()
+    for name, old in volumes.items():
+        new = old + "-restored"
+        podman("volume", "create", new)
+        all_volumes.append(new)
+        podman(
+            "run",
+            "--rm",
+            "--network",
+            "none",
+            "--user",
+            "1040:1040",
+            "-v",
+            f"{old}:/old:ro",
+            "-v",
+            f"{new}:/new:U",
+            "--entrypoint",
+            "cp",
+            args.image,
+            "-a",
+            "/old/.",
+            "/new/",
+        )
+        mounts.extend(["-v", f"{new}:/usr/src/paperless/{name}:U"])
+    token = None
+    url = start(args.image, True)
+    token = authenticate()
+    assert download(signed["id"], True) == base64.b64decode(fixtures["signed.zip"])
+    assert download(signed["id"]) == base64.b64decode(fixtures["signed.pdf"])
+    assert docs()["signed"]["custom_fields"] == signed["custom_fields"]
+    assert docs()["signed"]["tags"] == signed["tags"]
+    assert docs()["folder"]["tags"] == folder_doc["tags"]
+    assert api(f"/api/documents/{folder_doc['id']}/notes/")[0]["note"] == yellow_note
+    assert api(f"/api/documents/{signed['id']}/notes/")[0]["note"] == notes[0]["note"]
+    assert any(
+        row["id"] == signed["id"]
+        for row in api("/api/documents/?query=synthetic")["results"]
+    )
+    manage("""
+import os
+from documents.models import Document
+from documents.parsers import ParseError
+from paperless_esig.integration import verify_evidence,check_duplicate,reconcile,evidence_root
+assert os.geteuid()==1040
+doc=Document.objects.get(title='signed')
+key=verify_evidence(doc)
+folder=evidence_root()/key
+assert any(len(p.name)==64 for p in folder.iterdir())
+assert key not in reconcile()
+original=doc.source_path.read_bytes()
+note=doc.notes.get().note
+for replacement in (b'changed',None):
+    try:
+        if replacement is None:
+            doc.source_path.unlink()
+        else:
+            doc.source_path.write_bytes(replacement)
+        for fn,arg in ((verify_evidence,doc),(check_duplicate,doc.checksum)):
+            try:
+                fn(arg)
+            except ParseError:
+                pass
+            else:
+                raise AssertionError('damaged ZIP accepted')
+        assert doc.notes.get().note==note
+    finally:
+        doc.source_path.write_bytes(original)
+    assert verify_evidence(doc)==key
+""")
+    print("Restored UID 1040, SQLite, media, search and evidence passed", flush=True)
     manage(
         "from documents.models import CustomField; "
         "CustomField.objects.filter(name='ЭП: подпись').update(data_type='integer')"
@@ -326,4 +431,4 @@ try:
 finally:
     podman("rm", "-f", app, redis, check=False)
     podman("network", "rm", network, check=False)
-    podman("volume", "rm", *volumes.values(), check=False)
+    podman("volume", "rm", *all_volumes, check=False)

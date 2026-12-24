@@ -1,8 +1,12 @@
 """Executed inside the release image. Only synthetic documents leave it."""
 
 import base64
+import hashlib
 import json
+import shutil
 import subprocess
+import sys
+from importlib.resources import files
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from time import monotonic
@@ -11,6 +15,7 @@ from zipfile import ZipFile
 import pikepdf
 
 from paperless_esig.openssl import OpenSSL
+from paperless_esig.verify import load_roots
 
 with TemporaryDirectory() as directory:
     work = Path(directory)
@@ -59,24 +64,90 @@ with TemporaryDirectory() as directory:
         "synthetic.key",
         "-subj",
         "/CN=Synthetic GOST",
+        "-set_serial",
+        "0x1234567890123456789012345678901234567890",
         "-md_gost12_256",
         "-days",
-        "1",
+        "2",
+        "-addext",
+        "basicConstraints=critical,CA:TRUE",
+        "-addext",
+        "keyUsage=critical,keyCertSign,cRLSign",
         "-out",
         "synthetic.pem",
+    )
+
+    # Only the disposable test volume gets the synthetic CA. Never export its key.
+    load_roots()
+    installed = files("paperless_esig") / "roots"
+    roots = Path(sys.argv[1])
+    for cert in installed.glob("*.cer"):
+        shutil.copyfile(cert, roots / cert.name)
+    manifest = json.loads((installed / "manifest.json").read_text())
+    openssl("x509", "-in", "synthetic.pem", "-outform", "DER", "-out", "test.cer")
+    der = (work / "test.cer").read_bytes()
+    (roots / manifest[0]["file"]).write_bytes(der)
+    manifest[0].update(
+        sha256=hashlib.sha256(der).hexdigest(),
+        source="synthetic",
+        provenance="test only",
+    )
+    (roots / "manifest.json").write_text(json.dumps(manifest))
+    openssl(
+        "genpkey",
+        "-algorithm",
+        "gost2012_256",
+        "-pkeyopt",
+        "paramset:A",
+        "-out",
+        "leaf.key",
+    )
+    openssl(
+        "req",
+        "-new",
+        "-key",
+        "leaf.key",
+        "-subj",
+        "/CN=Synthetic document signer",
+        "-md_gost12_256",
+        "-out",
+        "leaf.csr",
+    )
+    (work / "leaf.ext").write_text(
+        "basicConstraints=critical,CA:FALSE\nkeyUsage=critical,digitalSignature\nextendedKeyUsage=1.3.6.1.5.5.7.3.36\n"
+    )
+    openssl(
+        "x509",
+        "-req",
+        "-in",
+        "leaf.csr",
+        "-CA",
+        "synthetic.pem",
+        "-CAkey",
+        "synthetic.key",
+        "-set_serial",
+        "2",
+        "-days",
+        "1",
+        "-md_gost12_256",
+        "-extfile",
+        "leaf.ext",
+        "-out",
+        "leaf.pem",
     )
 
     for name in ("signed", "folder", "rollback"):
         openssl(
             "cms",
             "-sign",
+            *(["-cades"] if name == "folder" else []),
             "-binary",
             "-in",
             f"{name}.pdf",
             "-signer",
-            "synthetic.pem",
+            "leaf.pem",
             "-inkey",
-            "synthetic.key",
+            "leaf.key",
             "-md",
             "md_gost12_256",
             "-outform",
@@ -90,7 +161,8 @@ with TemporaryDirectory() as directory:
 
     print(
         json.dumps(
-            {
+            {"roots_path": str(installed)}
+            | {
                 name: base64.b64encode((work / name).read_bytes()).decode()
                 for name in (
                     "plain.pdf",

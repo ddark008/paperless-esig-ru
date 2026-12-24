@@ -13,15 +13,16 @@ from importlib.resources import files
 from pathlib import Path
 
 from asn1crypto import cms as asn1_cms
-from asn1crypto import crl, ocsp, pem, tsp
+from asn1crypto import core, crl, ocsp, pem, tsp
 
 from paperless_esig import __version__, cms
 from paperless_esig.bundle import MIB, BundleError, open_bundle
 from paperless_esig.network import FetchError, Network
 from paperless_esig.openssl import CryptoError, OpenSSL, signature_status
 
-POLICY = "ru-cms-v1"
-REPORT_PREFIX = "Paperless ESig RU / schema=1"
+POLICY = "ru-cms-v2.1"
+LOCAL_TAG = "ЭП: проверена локально"
+REPORT_PREFIX = "Paperless ESig RU / schema=2"
 FUTURE_SKEW = timedelta(minutes=5)
 DOCUMENT_SIGNING = "1.3.6.1.5.5.7.3.36"
 ANY_EKU = "2.5.29.37.0"
@@ -97,6 +98,18 @@ def _crl_urls(cert):
     return urls
 
 
+def source_id(url):
+    # Certificate URLs may contain credentials even in path segments.
+    return "url-sha256:" + hashlib.sha256(url.encode()).hexdigest()
+
+
+def qualification(cert, when):
+    return {
+        "key_period": state("unknown", "KEY_PERIOD_UNPROVEN"),
+        "accreditation": state("unknown", "ACCREDITATION_UNPROVEN"),
+    }
+
+
 class Verifier:
     def __init__(self, directory: Path, now: datetime, roots=None):
         self.directory = directory
@@ -112,8 +125,32 @@ class Verifier:
             cms.fingerprint(c): (c, source)
             for c, source in (load_roots() if roots is None else roots)
         }
+        self.objects = directory / "objects"
+        self.objects.mkdir(mode=0o700)
+        self.sources = {}
+        self.crls = []
+        self.token_crls = []
         self.pem_cache = {}
         self.chain_cache = {}
+
+    def retain(self, data, kind, source):
+        key = hashlib.sha256(data).hexdigest()
+        if key not in self.sources:
+            with (self.objects / key).open("xb") as stream:
+                os.fchmod(stream.fileno(), 0o600)
+                stream.write(data)
+            self.sources[key] = {"kind": kind, "source": source}
+        return key
+
+    def remember_chain(self, path):
+        return [
+            self.retain(
+                cms.cert_der(c),
+                "certificate",
+                "root" if cms.fingerprint(c) in self.roots else "CMS",
+            )
+            for c in path
+        ]
 
     def cert_file(self, cert):
         key = cms.fingerprint(cert)
@@ -244,6 +281,11 @@ class Verifier:
                         for candidate in fetched[:64]:
                             fingerprint = cms.fingerprint(candidate)
                             if fingerprint not in candidates and len(candidates) < 64:
+                                self.retain(
+                                    cms.cert_der(candidate),
+                                    "certificate",
+                                    source_id(url),
+                                )
                                 candidates[fingerprint] = candidate
                                 added = True
                     except (ValueError, TypeError, KeyError, FetchError):
@@ -252,11 +294,14 @@ class Verifier:
                 break
         return failed or state("unknown", "CHAIN_INCOMPLETE"), ()
 
-    def _crl(self, cert, issuer, url, when):
-        evidence = {"kind": "CRL", "source": url}
+    def _crl(self, cert, issuer, url, when, data=None):
+        evidence = {"kind": "CRL", "source": source_id(url) if url else "CMS"}
         try:
-            path, provenance = self.network.fetch(url, 32 * MIB)
-            data = _der(path.read_bytes())
+            if data is None:
+                path, provenance = self.network.fetch(url, 32 * MIB)
+                data = _der(path.read_bytes())
+                evidence["source"] = source_id(provenance["url"])
+            evidence["sha256"] = self.retain(data, "CRL", evidence["source"])
             parsed = crl.CertificateList.load(data, strict=True)
             body = parsed["tbs_cert_list"]
             if body["issuer"].dump() != issuer.subject.dump():
@@ -284,8 +329,6 @@ class Verifier:
                 {
                     "this_update": this_update.isoformat(),
                     "next_update": next_update.isoformat() if next_update else None,
-                    "sha256": hashlib.sha256(data).hexdigest(),
-                    "source": provenance["url"],
                 }
             )
             if (
@@ -300,7 +343,7 @@ class Verifier:
                     "-inform",
                     "DER",
                     "-in",
-                    str(self.crypto.write(data)),
+                    str(self.objects / evidence["sha256"]),
                     "-CAfile",
                     str(self.cert_file(issuer)),
                     "-verify",
@@ -328,12 +371,13 @@ class Verifier:
                         )
                     ):
                         raise ValueError("CRL_ENTRY_UNSUPPORTED")
+                evidence["revoked_at"] = revoked["revocation_date"].native.isoformat()
                 if revoked["revocation_date"].native <= when:
                     status = "fail"
             evidence.update(
                 state(status, "REVOKED" if status == "fail" else "NOT_REVOKED")
             )
-        except (ValueError, TypeError, KeyError, FetchError, CryptoError) as error:
+        except MALFORMED as error:
             evidence.update(
                 state(
                     "unknown",
@@ -344,8 +388,64 @@ class Verifier:
             )
         return evidence
 
+    def responder(self, basic, issuer, path, produced_at, evidence):
+        rid = basic["tbs_response_data"]["responder_id"]
+        if len(basic["certs"] or []) > 64:
+            raise ValueError("OCSP_CERT_LIMIT")
+        candidates = {cms.fingerprint(c): c for c in [*basic["certs"], *path]}
+        matches = [
+            c
+            for c in candidates.values()
+            if (
+                c.subject.dump() == rid.chosen.untag().dump()
+                if rid.name == "by_name"
+                else c.public_key.sha1 == rid.chosen.native
+            )
+        ]
+        if len(matches) != 1:
+            raise ValueError("OCSP_RESPONDER_AMBIGUOUS")
+        responder = matches[0]
+        evidence["responder"] = self.retain(
+            cms.cert_der(responder), "certificate", "OCSP"
+        )
+        if cms.fingerprint(responder) == cms.fingerprint(issuer):
+            return responder
+        usage = responder.extended_key_usage_value
+        if (
+            responder.issuer.dump() != issuer.subject.dump()
+            or not usage
+            or "ocsp_signing" not in usage.native
+        ):
+            raise ValueError("OCSP_UNAUTHORIZED")
+        trusted, chain = self.chain(responder, path, produced_at, purpose="ocsphelper")
+        if (
+            trusted["status"] != "pass"
+            or len(chain) < 2
+            or cms.fingerprint(chain[1]) != cms.fingerprint(issuer)
+        ):
+            raise ValueError("OCSP_RESPONDER_UNTRUSTED")
+        evidence["responder_chain"] = self.remember_chain(chain)
+        no_check = [
+            e
+            for e in responder["tbs_certificate"]["extensions"]
+            if e["extn_id"].native == "ocsp_no_check"
+        ]
+        if len(no_check) == 1 and no_check[0]["extn_value"].contents == bytes.fromhex(
+            "0500"
+        ):
+            evidence["no_check"] = True
+        else:
+            # Only independent CRLs here: never recurse into the same responder.
+            decision, answers = self.revocation(chain, produced_at, crl_only=True)
+            evidence["responder_evidence"] = answers
+            if decision["reason"] == "CHECK_TIMEOUT":
+                raise CryptoError("CHECK_TIMEOUT")
+            if decision["status"] != "pass":
+                raise ValueError("OCSP_RESPONDER_STATUS")
+        return responder
+
     def _ocsp(self, cert, issuer, path, url, when):
-        evidence = {"kind": "OCSP", "source": url}
+        evidence = {"kind": "OCSP", "source": source_id(url)}
         try:
             request_path = self.crypto.write(b"", ".ocsp-request")
             generated = self.crypto.run(
@@ -367,7 +467,10 @@ class Verifier:
                 "request_list"
             ][0]["req_cert"].native
             reply_path, provenance = self.network.fetch(url, MIB, request_data)
-            parsed = ocsp.OCSPResponse.load(reply_path.read_bytes(), strict=True)
+            data = reply_path.read_bytes()
+            evidence["source"] = source_id(provenance["url"])
+            evidence["sha256"] = self.retain(data, "OCSP", evidence["source"])
+            parsed = ocsp.OCSPResponse.load(data, strict=True)
             if parsed["response_status"].native != "successful":
                 raise ValueError("OCSP_UNSUCCESSFUL")
             basic = parsed["response_bytes"]["response"].parsed
@@ -398,8 +501,10 @@ class Verifier:
                 )
             ):
                 raise ValueError("OCSP_EXTENSION_UNSUPPORTED")
+            responder = self.responder(basic, issuer, path, produced_at, evidence)
+            others = {cms.fingerprint(c): c for c in [responder, *path[1:-1]]}
             untrusted = self.crypto.write(
-                b"".join(cms.cert_pem(c) for c in path[:-1]), ".pem"
+                b"".join(cms.cert_pem(c) for c in others.values()), ".pem"
             )
             checked = self.crypto.run(
                 [
@@ -414,6 +519,7 @@ class Verifier:
                     str(self.cert_file(path[-1])),
                     "-no-CApath",
                     "-no-CAstore",
+                    "-no_intern",
                     "-verify_other",
                     str(untrusted),
                     "-no_nonce",
@@ -426,16 +532,17 @@ class Verifier:
             value = answer["cert_status"]
             status = "pass" if value.name == "good" else "unknown"
             if value.name == "revoked":
+                evidence["revoked_at"] = value.chosen[
+                    "revocation_time"
+                ].native.isoformat()
                 status = (
                     "fail" if value.chosen["revocation_time"].native <= when else "pass"
                 )
             evidence.update(
                 {
-                    "source": provenance["url"],
                     "this_update": this_update.isoformat(),
                     "next_update": next_update.isoformat(),
                     "produced_at": produced_at.isoformat(),
-                    "sha256": hashlib.sha256(reply_path.read_bytes()).hexdigest(),
                     **state(
                         status,
                         "REVOKED"
@@ -446,7 +553,7 @@ class Verifier:
                     ),
                 }
             )
-        except (ValueError, TypeError, KeyError, FetchError, CryptoError) as error:
+        except MALFORMED as error:
             evidence.update(
                 state(
                     "unknown",
@@ -457,19 +564,37 @@ class Verifier:
             )
         return evidence
 
-    def revocation(self, path, when):
+    def revocation(self, path, when, *, crl_only=False):
         evidence = []
         statuses = []
         for index, cert in enumerate(path[:-1]):
             issuer = path[index + 1]
-            answers = [
-                self._crl(cert, issuer, url, when) for url in _crl_urls(cert)[:4]
-            ]
-            answers.extend(
-                self._ocsp(cert, issuer, path, url, when) for url in cert.ocsp_urls[:4]
-            )
+            answers = []
+            sources = [("CRL", None, data) for data in self.crls + self.token_crls]
+            sources.extend(("CRL", url, None) for url in _crl_urls(cert)[:4])
+            if not crl_only:
+                sources.extend(("OCSP", url, None) for url in cert.ocsp_urls[:4])
+            for kind, url, data in sources:
+                if time.monotonic() >= self.deadline:
+                    break
+                item = (
+                    self._crl(cert, issuer, url, when, data)
+                    if kind == "CRL"
+                    else self._ocsp(cert, issuer, path, url, when)
+                )
+                item["certificate"] = cms.fingerprint(cert)
+                answers.append(item)
             evidence.extend(answers)
             values = {a["status"] for a in answers}
+            if (
+                len(answers) != len(sources)
+                or any(
+                    a["reason"] in {"CHECK_TIMEOUT", "REQUEST_TIMEOUT"} for a in answers
+                )
+                and time.monotonic() >= self.deadline
+            ):
+                statuses.append(state("unknown", "CHECK_TIMEOUT"))
+                continue
             if "pass" in values and "fail" in values:
                 statuses.append(state("unknown", "REVOCATION_CONFLICT"))
             elif "fail" in values:
@@ -479,6 +604,11 @@ class Verifier:
             else:
                 statuses.append(state("unknown", "REVOCATION_UNAVAILABLE"))
         status = aggregate(s["status"] for s in statuses)
+        if (crl_only or status == "unknown") and any(
+            s["reason"] == "CHECK_TIMEOUT" for s in statuses
+        ):
+            # A timeout outranks missing data. Only a completed signer or TSA failure takes precedence.
+            return state("unknown", "CHECK_TIMEOUT"), evidence
         reason = next(
             (s["reason"] for s in statuses if s["status"] == status),
             "REVOCATION_UNAVAILABLE",
@@ -486,20 +616,45 @@ class Verifier:
         return state(status, reason), evidence
 
     def timestamp(self, signer, certs):
-        attributes = [
-            a
-            for a in signer["unsigned_attrs"]
-            if a["type"].dotted == "1.2.840.113549.1.9.16.2.14"
-        ]
-        if not attributes:
-            return None, None
+        # Token evidence belongs only to this SignerInfo and its two assessments.
+        self.token_crls = []
+        try:
+            attributes = [
+                a
+                for a in signer["unsigned_attrs"]
+                if a["type"].dotted == "1.2.840.113549.1.9.16.2.14"
+            ]
+            if not attributes:
+                return None, None
+            # Each CRL authenticates itself independently of the time assertion.
+            for attribute in attributes:
+                for candidate in attribute["values"]:
+                    if isinstance(candidate["content"], asn1_cms.SignedData):
+                        lists = cms.embedded_crls(candidate["content"])
+                        if len(self.token_crls) + len(lists) > 64:
+                            raise ValueError("CMS_LIMIT")
+                        self.token_crls.extend(lists)
+        except MALFORMED:
+            self.token_crls = []
+            return None, state("unknown", "TIMESTAMP_CRLS_UNREADABLE")
         try:
             if len(attributes) != 1 or len(attributes[0]["values"]) != 1:
-                raise TypeError("TIMESTAMP_UNSUPPORTED")
-            token = asn1_cms.ContentInfo.load(attributes[0]["values"][0].dump())
-            data = token["content"]["encap_content_info"]["content"].parsed
+                return None, state("unknown", "TIMESTAMP_UNSUPPORTED")
+            raw = attributes[0]["values"][0].dump()
+            token_id = self.retain(raw, "timestamp", "CMS")
+            token = asn1_cms.ContentInfo.load(raw, strict=True)
+            if token["content_type"].native != "signed_data" or not isinstance(
+                token["content"], asn1_cms.SignedData
+            ):
+                return None, state("unknown", "TIMESTAMP_UNSUPPORTED")
+            encapsulated = token["content"]["encap_content_info"]
+            if encapsulated["content_type"].native != "tst_info" or not isinstance(
+                encapsulated["content"], core.ParsableOctetString
+            ):
+                return None, state("unknown", "TIMESTAMP_UNSUPPORTED")
+            data = encapsulated["content"].parsed
             if not isinstance(data, tsp.TSTInfo):
-                raise TypeError("TIMESTAMP_UNSUPPORTED")
+                return None, state("unknown", "TIMESTAMP_UNSUPPORTED")
             when = data["gen_time"].native
             if when > self.now + FUTURE_SKEW:
                 raise ValueError("TIMESTAMP_IN_FUTURE")
@@ -509,8 +664,8 @@ class Verifier:
                 for c in token["content"]["certificates"]
                 if c.name == "certificate"
             ]
-            if len(signers) != 1:
-                raise TypeError("TIMESTAMP_UNSUPPORTED")
+            if len(signers) != 1 or len(embedded) > 64:
+                return None, state("unknown", "TIMESTAMP_UNSUPPORTED")
             timestamp_signer = signers[0]
             if timestamp_signer["sid"].name != "issuer_and_serial_number":
                 raise ValueError("TIMESTAMP_SIGNER_UNSUPPORTED")
@@ -571,176 +726,293 @@ class Verifier:
             if not checked.ok:
                 raise ValueError("TIMESTAMP_NOT_CONFIRMED")
             revoked, evidence = self.revocation(path, when)
-            if revoked["status"] != "pass":
-                raise ValueError("TIMESTAMP_NOT_CONFIRMED")
-            return when, {
-                "status": "pass",
+            confirmed = revoked["status"] == "pass"
+            return when if confirmed else None, {
+                "status": "pass" if confirmed else "unknown",
+                "reason": revoked.get("reason", "TIMESTAMP_CHECKED"),
+                "sha256": token_id,
+                "revocation": revoked,
                 "time": when.isoformat(),
-                "chain": [cms.fingerprint(c) for c in path],
+                "chain": self.remember_chain(path),
                 "evidence": evidence,
             }
-        except (ValueError, TypeError, KeyError, CryptoError):
+        except MALFORMED:
             return None, state("unknown", "TIMESTAMP_NOT_CONFIRMED")
 
-    def pair(self, pair):
+    def assessment(self, cert, certs, when):
+        validity = cert["tbs_certificate"]["validity"]
+        warning = None
+        valid = validity["not_before"].native <= when < validity["not_after"].native
         try:
-            info, signers, certs = cms.parse(pair.signature.read_bytes())
-        except (ValueError, TypeError, KeyError, IndexError, RecursionError):
-            return [
-                {
-                    "file": pair.name,
-                    "signature_file": pair.signature_name,
-                    "index": 0,
-                    "signature": state("unknown", "CMS_UNREADABLE"),
-                    "certificate": state("unknown", "CERTIFICATE_UNAVAILABLE"),
-                    "revocation": state("unknown", "REVOCATION_UNAVAILABLE"),
-                    "time_basis": "unknown",
-                }
+            if time.monotonic() >= self.deadline:
+                raise CryptoError("CHECK_TIMEOUT")
+            trusted, path = self.chain(cert, certs, when)
+        except (CryptoError, FetchError) as error:
+            trusted, path = state("unknown", str(error)), []
+            warning = str(error)
+        except MALFORMED:
+            warning = "CHAIN_UNREADABLE"
+            trusted, path = state("unknown", warning), []
+        purpose = state("unknown", "PURPOSE_UNCONFIRMED")
+        if trusted["status"] == "pass":
+            purpose = state("pass", "DOCUMENT_SIGNING")
+            for depth, candidate in enumerate(path):
+                usage = candidate.extended_key_usage_value
+                allowed = {DOCUMENT_SIGNING, ANY_EKU} if depth else {DOCUMENT_SIGNING}
+                if usage is not None and not allowed.intersection(
+                    oid.dotted for oid in usage
+                ):
+                    purpose = state("unknown", "PURPOSE_UNSUPPORTED")
+                    break
+        checks = {
+            "trust": trusted,
+            "purpose": purpose,
+            "validity": state("pass", "IN_PERIOD")
+            if valid
+            else state("fail", "CERTIFICATE_TIME_INVALID"),
+            **qualification(cert, when),
+        }
+        status = aggregate(x["status"] for x in checks.values())
+        reason = next(x["reason"] for x in checks.values() if x["status"] == status)
+        result = {
+            "time": when.isoformat(),
+            "checks": checks,
+            "certificate": state(status, reason),
+            "revocation": state("unknown", "NO_TRUSTED_CHAIN"),
+        }
+        if warning:
+            result["warning"] = warning
+        if path:
+            result["chain"] = self.remember_chain(path)
+            result["root_source"] = self.roots[result["chain"][-1]][1]
+            result["revocation"], result["evidence"] = self.revocation(path, when)
+        return result
+
+    def check_digest(self, row, pair, info, signer):
+        try:
+            digest, content_type, v2 = cms.attributes(info, signer)
+        except MALFORMED:
+            row["attributes"] = state("unknown", "ATTRIBUTES_UNREADABLE")
+            return None
+        if not digest or not content_type or not v2:
+            row["attributes"] = state("fail", "REQUIRED_ATTRIBUTES_INVALID")
+        else:
+            row["attributes"] = state("unknown", "ATTRIBUTES_UNCONFIRMED")
+        if not digest:
+            return digest
+        try:
+            algorithm = cms.DIGESTS.get(signer["digest_algorithm"]["algorithm"].dotted)
+            hashed = (
+                self.crypto.run(["dgst", "-" + algorithm, "-binary", str(pair.content)])
+                if algorithm
+                else None
+            )
+        except CryptoError as error:
+            row.setdefault("warnings", []).append(str(error))
+            hashed = None
+        except MALFORMED:
+            hashed = None
+        if hashed is None or not hashed.ok:
+            if row["attributes"]["status"] != "fail":
+                row["attributes"] = state("unknown", "DIGEST_UNAVAILABLE")
+        elif hashed.out != digest:
+            row["signature"] = row["attributes"] = state("fail", "DIGEST_MISMATCH")
+        return digest
+
+    def signature(self, row, pair, info, signer, cert, digest):
+        digest_oid = signer["digest_algorithm"]["algorithm"].dotted
+        if SIGNATURE_DIGESTS.get(row["algorithm"]) != digest_oid:
+            if row["attributes"]["status"] != "fail":
+                row["attributes"] = state("unknown", "ALGORITHM_UNSUPPORTED")
+            return state("unknown", "ALGORITHM_UNSUPPORTED")
+        if digest == b"":
+            return state("unknown", "DIGEST_MISSING_OR_AMBIGUOUS")
+        checked = self.crypto.run(
+            [
+                "cms",
+                "-verify",
+                "-binary",
+                "-noverify",
+                "-nointern",
+                "-certfile",
+                str(self.cert_file(cert)),
+                "-inform",
+                "DER",
+                "-in",
+                str(self.crypto.write(cms.one_signer(info, signer))),
+                "-content",
+                str(pair.content),
+                "-out",
+                os.devnull,
             ]
-        if not signers:
-            return [
-                {
-                    "file": pair.name,
-                    "signature_file": pair.signature_name,
-                    "index": 0,
-                    "signature": state("fail", "NO_SIGNERS"),
-                    "certificate": state("unknown", "NO_SIGNERS"),
-                    "revocation": state("unknown", "NO_SIGNERS"),
-                    "time_basis": "unknown",
-                }
-            ]
-        results = []
-        for index, signer in enumerate(signers):
-            row = {
+        )
+        return state(*signature_status(checked))
+
+    def check_binding(self, row, signer, cert):
+        try:
+            ess, profile = cms.ess_status(signer, cert, self.crypto)
+        except CryptoError as error:
+            ess, profile = "unknown", str(error)
+        except MALFORMED:
+            ess, profile = "unknown", "ESS_UNREADABLE"
+        row["binding"] = state(ess, profile)
+        row["profile"] = profile
+        if row["attributes"]["reason"] == "ATTRIBUTES_UNCONFIRMED" or (
+            ess == "fail" and row["attributes"]["status"] != "fail"
+        ):
+            row["attributes"] = state(ess, profile)
+
+    def check_signer(self, row, pair, info, signer, cert, digest):
+        row["certificate_sha256"] = self.retain(
+            cms.cert_der(cert), "certificate", "CMS"
+        )
+        try:
+            validity = cert["tbs_certificate"]["validity"]
+            row.update(
+                subject=clean(cert.subject.human_friendly),
+                issuer=clean(cert.issuer.human_friendly),
+                not_before=validity["not_before"].native.isoformat(),
+                not_after=validity["not_after"].native.isoformat(),
+                sid_sha256=hashlib.sha256(signer["sid"].dump()).hexdigest(),
+            )
+        except MALFORMED:
+            row.setdefault("warnings", []).append("CERTIFICATE_METADATA_UNREADABLE")
+        try:
+            row["algorithm"] = signer["signature_algorithm"]["algorithm"].dotted
+            if row["signature"]["status"] != "fail":
+                row["signature"] = self.signature(row, pair, info, signer, cert, digest)
+        except CryptoError as error:
+            row["signature"] = state("unknown", str(error))
+            row.setdefault("warnings", []).append(str(error))
+        except MALFORMED:
+            if row["signature"]["status"] != "fail":
+                row["signature"] = state("unknown", "SIGNATURE_UNREADABLE")
+        self.check_binding(row, signer, cert)
+
+    def pair(self, pair):
+        def pending(index, reason):
+            return {
                 "file": pair.name,
                 "signature_file": pair.signature_name,
-                "index": index + 1,
-                "signature": state("unknown", "CERTIFICATE_MISSING"),
-                "certificate": state("unknown", "CERTIFICATE_MISSING"),
-                "revocation": state("unknown", "REVOCATION_UNAVAILABLE"),
+                "index": index,
+                **{k: state("unknown", reason) for k in STAGES},
+                "current": state("unknown", reason),
+                "historical": state("unknown", reason),
                 "time_basis": "unknown",
             }
+
+        try:
+            info, signers, certs = cms.parse(pair.signature.read_bytes())
+        except MALFORMED:
+            return [pending(0, "CMS_UNREADABLE")]
+        if not signers:
+            return [pending(0, "NO_SIGNERS")]
+        try:
+            self.crls = cms.embedded_crls(info["content"])
+            crls_readable = True
+        except MALFORMED:
+            self.crls = []
+            crls_readable = False
+        results = []
+        # Decode one entry at a time so a bad tag cannot erase other results.
+        for index in range(len(signers)):
             try:
-                cert = cms.signer_certificate(signer, certs)
-                if cert is None:
-                    results.append(row)
-                    continue
-                validity = cert["tbs_certificate"]["validity"]
-                row.update(
-                    {
-                        "certificate_sha256": cms.fingerprint(cert),
-                        "subject": clean(cert.subject.human_friendly),
-                        "issuer": clean(cert.issuer.human_friendly),
-                        "not_before": validity["not_before"].native.isoformat(),
-                        "not_after": validity["not_after"].native.isoformat(),
-                        "sid_sha256": hashlib.sha256(signer["sid"].dump()).hexdigest(),
-                        "algorithm": signer["signature_algorithm"]["algorithm"].dotted,
-                    }
-                )
-                digest_oid = signer["digest_algorithm"]["algorithm"].dotted
-                if SIGNATURE_DIGESTS.get(row["algorithm"]) != digest_oid:
-                    row["signature"] = state("unknown", "ALGORITHM_UNSUPPORTED")
-                else:
-                    checked = self.crypto.run(
-                        [
-                            "cms",
-                            "-verify",
-                            "-binary",
-                            "-noverify",
-                            "-nointern",
-                            "-certfile",
-                            str(self.cert_file(cert)),
-                            "-inform",
-                            "DER",
-                            "-in",
-                            str(self.crypto.write(cms.one_signer(info, signer))),
-                            "-content",
-                            str(pair.content),
-                            "-out",
-                            os.devnull,
-                        ]
-                    )
-                    status, reason = signature_status(checked)
-                    if status == "pass":
-                        try:
-                            ess, profile = cms.ess_status(signer, cert, self.crypto)
-                        except CryptoError as error:
-                            status, reason = "unknown", str(error)
-                        except (
-                            ValueError,
-                            TypeError,
-                            KeyError,
-                            IndexError,
-                            RecursionError,
-                        ):
-                            status, reason = "unknown", "ESS_UNREADABLE"
-                        else:
-                            row["profile"] = profile
-                            if ess != "pass":
-                                status, reason = ess, profile
-                    row["signature"] = state(status, reason)
-                timestamp, timestamp_info = self.timestamp(signer, certs)
-                declared = cms.signing_time(signer)
-                when = timestamp or (
-                    declared
-                    if declared
-                    and declared <= self.now + FUTURE_SKEW
-                    and row["signature"]["status"] == "pass"
-                    else self.now
-                )
-                row.update(
-                    {
-                        "declared_time": declared.isoformat() if declared else None,
-                        "evaluation_time": when.isoformat(),
-                        "time_basis": "trusted_timestamp"
-                        if timestamp
-                        else "claimed"
-                        if when != self.now
-                        else "current",
-                        "timestamp": timestamp_info,
-                    }
-                )
-                trusted, path = self.chain(cert, certs, when)
-                if trusted["status"] == "pass":
-                    for depth, candidate in enumerate(path):
-                        usage = candidate.extended_key_usage_value
-                        allowed = (
-                            {DOCUMENT_SIGNING, ANY_EKU} if depth else {DOCUMENT_SIGNING}
-                        )
-                        if usage is not None and not allowed.intersection(
-                            oid.dotted for oid in usage
-                        ):
-                            trusted = state("unknown", "PURPOSE_UNSUPPORTED")
-                            break
-                if (
-                    row["time_basis"] == "claimed"
-                    and trusted["reason"] == "CERTIFICATE_TIME_INVALID"
-                ):
-                    trusted = state("unknown", "CERTIFICATE_TIME_UNCONFIRMED")
-                row["certificate"] = trusted
-                row["extended_key_usage"] = (
-                    cert.extended_key_usage_value.native
-                    if cert.extended_key_usage_value
-                    else None
-                )
-                if path:
-                    root_fp = cms.fingerprint(path[-1])
-                    row.update(
-                        {
-                            "chain": [cms.fingerprint(c) for c in path],
-                            "root": root_fp,
-                            "root_source": self.roots[root_fp][1],
-                        }
-                    )
-                    row["revocation"], row["evidence"] = self.revocation(path, when)
-            except (CryptoError, FetchError) as error:
-                for stage in ["signature", "certificate", "revocation"]:
-                    if row[stage]["status"] == "unknown":
-                        row[stage] = state("unknown", str(error))
-            except (ValueError, TypeError, KeyError, IndexError, RecursionError):
-                row.setdefault("warnings", []).append("PROFILE_UNSUPPORTED")
+                signer = signers[index]
+            except MALFORMED:
+                row = pending(index + 1, "SIGNER_INFO_UNREADABLE")
+                row["warnings"] = ["SIGNER_INFO_UNREADABLE"]
+                results.append(row)
+                continue
+            row = pending(index + 1, "CERTIFICATE_MISSING")
+            if not crls_readable:
+                row["warnings"] = ["CMS_CRLS_UNREADABLE"]
             results.append(row)
+            try:
+                if time.monotonic() >= self.deadline:
+                    raise CryptoError("CHECK_TIMEOUT")
+                digest = self.check_digest(row, pair, info, signer)
+                cert = cms.signer_certificate(signer, certs)
+                if cert is not None:
+                    self.check_signer(row, pair, info, signer, cert, digest)
+                try:
+                    declared = cms.signing_time(signer)
+                except MALFORMED:
+                    declared = None
+                row["declared_time"] = declared.isoformat() if declared else None
+                timestamp, row["timestamp"] = self.timestamp(signer, certs)
+                if (row["timestamp"] or {}).get(
+                    "reason"
+                ) == "TIMESTAMP_CRLS_UNREADABLE":
+                    row.setdefault("warnings", []).append("TIMESTAMP_CRLS_UNREADABLE")
+                row["time_basis"] = "trusted_timestamp" if timestamp else "current"
+                row["evaluation_time"] = (timestamp or self.now).isoformat()
+                if not timestamp:
+                    row["historical"] = state("unknown", "NO_TRUSTED_TIMESTAMP")
+                if cert is None:
+                    continue
+                selected = "historical" if timestamp else "current"
+                for name, when in (
+                    [("historical", timestamp), ("current", self.now)]
+                    if timestamp
+                    else [("current", self.now)]
+                ):
+                    result = self.assessment(cert, certs, when)
+                    if "warning" in result:
+                        row.setdefault("warnings", []).append(result.pop("warning"))
+                    row[name] = result
+                    if name == selected:
+                        row["certificate"] = result["certificate"]
+                        row["revocation"] = result["revocation"]
+            except (CryptoError, FetchError) as error:
+                for stage in (*STAGES, "current", "historical"):
+                    if row[stage].get("reason") in (
+                        "CERTIFICATE_MISSING",
+                        "ATTRIBUTES_UNCONFIRMED",
+                    ):
+                        row[stage] = state("unknown", str(error))
+                row.setdefault("warnings", []).append(str(error))
+            except MALFORMED:
+                row.setdefault("warnings", []).append("PROFILE_UNSUPPORTED")
+            finally:
+                self.token_crls = []
         return results
+
+
+MALFORMED = (ValueError, TypeError, KeyError, IndexError, RecursionError, OverflowError)
+STAGES = ("signature", "binding", "attributes", "certificate", "revocation")
+
+
+def bundle_files(bundle):
+    return [
+        {
+            "name": p.name,
+            "sha256": p.content_hash,
+            "signature": p.signature_name,
+            "signature_sha256": p.signature_hash,
+        }
+        for p in bundle.pairs
+    ]
+
+
+def locally_verified(row):
+    if any(row[k]["status"] != "pass" for k in ("signature", "binding", "attributes")):
+        return False
+    basis = row["time_basis"]
+    if basis not in ("current", "trusted_timestamp"):
+        return False
+    assessment = row["historical" if basis == "trusted_timestamp" else "current"]
+    checks = assessment.get("checks", {})
+    if not all(
+        checks.get(k, {}).get("status") == "pass"
+        for k in ("trust", "purpose", "validity")
+    ):
+        return False
+    # An unavailable issuer can precede a conflict further up the chain.
+    revocation = row["revocation"]
+    return revocation["status"] == "pass" or (
+        revocation["reason"] == "REVOCATION_UNAVAILABLE"
+        and not any(e["status"] == "fail" for e in assessment.get("evidence", []))
+    )
 
 
 def check(path: Path, directory: Path, roots=None):
@@ -750,36 +1022,35 @@ def check(path: Path, directory: Path, roots=None):
     openssl_version = verifier.crypto.run(["version"]).out.decode().strip()
     signers = [s for pair in bundle.pairs for s in verifier.pair(pair)]
     summary = {
-        stage: aggregate(s[stage]["status"] for s in signers)
-        for stage in ["signature", "certificate", "revocation"]
+        stage: aggregate(s[stage]["status"] for s in signers) for stage in STAGES
     }
-    tag = (
-        "ЭП: ошибка"
-        if "fail" in summary.values()
-        else "ЭП: не удалось проверить"
-        if "unknown" in summary.values()
-        or any(
-            s["time_basis"] != "trusted_timestamp" or s.get("warnings") for s in signers
-        )
-        else "ЭП: проверена"
+    partial = time.monotonic() >= verifier.deadline or any(
+        s.get("warnings") for s in signers
     )
+    overall = aggregate([*summary.values(), "unknown" if partial else "pass"])
+    tag = {
+        "fail": "ЭП: ошибка",
+        "unknown": "ЭП: не удалось проверить",
+        "pass": "ЭП: проверена",
+    }[overall]
+    if (
+        overall == "unknown"
+        and not partial
+        and signers
+        and all(map(locally_verified, signers))
+    ):
+        tag = LOCAL_TAG
     return {
-        "schema": 1,
+        "schema": 2,
         "policy": POLICY,
+        "objects": verifier.sources,
+        "partial": partial,
         "checked_at": now.isoformat(),
         "version": __version__,
         "openssl": openssl_version,
         "zip_sha256": bundle.original_hash,
         "pdf": bundle.pdf_name,
-        "files": [
-            {
-                "name": p.name,
-                "sha256": p.content_hash,
-                "signature": p.signature_name,
-                "signature_sha256": p.signature_hash,
-            }
-            for p in bundle.pairs
-        ],
+        "files": bundle_files(bundle),
         "unsigned": list(bundle.unsigned),
         "summary": summary,
         "tag": tag,
@@ -791,21 +1062,68 @@ class ReportTooLarge(ValueError):
     pass
 
 
+def failure_reason(row):
+    if row["signature"]["reason"] == "DIGEST_MISMATCH":
+        return "Хеш файла не совпадает с указанным в подписи."
+    if row["signature"]["status"] == "fail":
+        return "Подпись не соответствует файлу."
+    if row["binding"]["status"] == "fail":
+        return "Подпись ссылается на другой сертификат."
+    if row["attributes"]["status"] == "fail":
+        if row["binding"]["reason"] == "ESS_MISSING":
+            return "Отсутствует обязательная привязка к сертификату (ESS)."
+        return "Нарушены требования к обязательным атрибутам подписи."
+    if row["revocation"]["status"] == "fail":
+        return "Сертификат подписанта или УЦ отозван."
+    if row["certificate"]["status"] == "fail":
+        if row["certificate"]["reason"] == "CERTIFICATE_TIME_INVALID":
+            return "Дата проверки вне срока действия сертификата."
+        return "Сертификат не прошёл проверку."
+    return None
+
+
 def render_note(result, separator):
     labels = {
         "pass": "подтверждено",
         "fail": "ошибка",
         "unknown": "не удалось проверить",
     }
-    heading = (
-        f"{REPORT_PREFIX}\nПроверка: {result['checked_at']}\nПроверен PDF: {result['pdf']}\n"
-        f"Подпись: {labels[result['summary']['signature']]}; цепочка: {labels[result['summary']['certificate']]}; "
+    heading = REPORT_PREFIX + "\n"
+    if result["tag"] == "ЭП: ошибка":
+        for row in result["signers"]:
+            if reason := failure_reason(row):
+                heading += (
+                    f"ЭП: ошибка. {reason} ({row['signature_file']} №{row['index']})\n"
+                )
+    heading += (
+        f"Проверка: {result['checked_at']}\nПроверен PDF: {result['pdf']}\n"
+        f"Подпись: {labels[result['summary']['signature']]}; сертификат: {labels[result['summary']['certificate']]}; "
         f"отзыв: {labels[result['summary']['revocation']]}\n"
         "Результат относится к исходным байтам на указанные даты. signingTime — заявление подписанта, не доверенная дата. "
         "Доверие к цепочке не устанавливает квалификацию, юридическую силу или разрешённое назначение подписи.\n"
-        "Ниже сохранены хеши, основания времени, корни и источники проверок.\n"
+        "Поле подписи отражает только целостность байтов. Итог учитывает также привязку, атрибуты, сертификат и отзыв.\n"
+        f"Набор доказательств {result.get('evidence_id', '—')}. Основание и обе оценки указаны для каждой подписи в JSON.\n"
     )
-    text = heading + separator + json.dumps(result, ensure_ascii=False, indent=2)
+    if result["tag"] == LOCAL_TAG:
+        heading += "ЭП проверена локально. Полное доверие не подтверждено.\n"
+    for row in result.get("signers", []):
+        heading += f"{row['file']} · {row['signature_file']} №{row['index']} — {row['time_basis']} {row.get('evaluation_time', '')}. "
+        for key, label in (("current", "Сейчас"), ("historical", "На метку")):
+            assessment = row[key]
+            if "certificate" in assessment:
+                heading += f"{label} — сертификат {labels[assessment['certificate']['status']]}, отзыв {labels[assessment['revocation']['status']]}. "
+                if assessment["revocation"]["status"] == "unknown" and any(
+                    e["status"] == "fail" for e in assessment.get("evidence", [])
+                ):
+                    heading += "Есть сведения об отзыве, итог не подтверждён. "
+            else:
+                heading += f"{label} — нет оценки. "
+        heading += "\n"
+    text = (
+        heading
+        + separator
+        + json.dumps(result, ensure_ascii=False, separators=(",", ":"))
+    )
     if len(text.encode()) > 256 * 1024:
         raise ReportTooLarge("REPORT_TOO_LARGE")
     return text

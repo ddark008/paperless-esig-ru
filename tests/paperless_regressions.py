@@ -23,6 +23,140 @@ from paperless_esig.intake import HOLDING_DIR, protect_consume_task
 from paperless_esig.parser import ESigDocumentParser
 
 
+def evidence_lifecycle():
+    import json
+    import subprocess
+    from concurrent.futures import ThreadPoolExecutor
+
+    from paperless_esig.verify import ReportTooLarge, render_note
+
+    with (
+        TemporaryDirectory() as directory,
+        override_settings(DATA_DIR=Path(directory), SCRATCH_DIR=Path(directory)),
+    ):
+        base = Path(directory)
+        source = base / "synthetic.zip"
+        with ZipFile(source, "w") as archive:
+            archive.writestr("a.pdf", b"%PDF-1.7\nfixture")
+            archive.writestr("a.sig", b"synthetic signature")
+        original = source.read_bytes()
+        with patch.object(
+            integration.subprocess,
+            "run",
+            side_effect=subprocess.TimeoutExpired("verify", 100),
+        ) as run:
+            try:
+                integration.verify_original(source)
+            except ParseError:
+                assert run.call_args.kwargs["timeout"] == 100
+                assert source.read_bytes() == original
+                assert list(base.iterdir()) == [source]
+            else:
+                raise AssertionError("accepted killed child")
+        with ThreadPoolExecutor(2) as pool:
+            first, second = pool.map(integration.verify_original, [source, source])
+        assert first["evidence_id"] != second["evidence_id"]
+        root = integration.evidence_root()
+        note = SimpleNamespace(note=render_note(first, integration.RESULT_SEPARATOR))
+        document = SimpleNamespace(
+            checksum=digest(source),
+            source_path=source,
+            notes=SimpleNamespace(filter=lambda **_: [note]),
+        )
+        assert integration.verify_evidence(document) == first["evidence_id"]
+        document.title = "ручная правка"
+        with patch.object(
+            integration.Document.objects, "filter", return_value=[document]
+        ):
+            integration.check_duplicate(document.checksum)
+            assert document.title == "ручная правка"
+            assert note.note == render_note(first, integration.RESULT_SEPARATOR)
+        for status, expected in (
+            ("pass", ["проверена", "доверенный", "не отозван"]),
+            ("unknown", ["не удалось проверить"] * 3),
+            ("fail", ["неверна", "недействительный", "отозван"]),
+        ):
+            values = integration.field_values(
+                {**first, "summary": dict.fromkeys(integration.FIELDS, status)}
+            )
+            assert [
+                values[name]["value_text"] for name, _ in integration.FIELDS.values()
+            ] == expected
+            assert (
+                values[integration.DATE_FIELD]["value_date"].isoformat()
+                == first["checked_at"][:10]
+            )
+        first["padding"] = ""
+        size = len(render_note(first, integration.RESULT_SEPARATOR).encode())
+        first["padding"] = "x" * (256 * 1024 - size)
+        assert (
+            len(render_note(first, integration.RESULT_SEPARATOR).encode()) == 256 * 1024
+        )
+        first["padding"] += "x"
+        try:
+            render_note(first, integration.RESULT_SEPARATOR)
+        except ReportTooLarge:
+            pass
+        else:
+            raise AssertionError("oversized report accepted")
+        blob = base / "blob"
+        blob.write_bytes(b"independent synthetic evidence")
+        key = digest(blob)
+        blob.rename(base / key)
+
+        def save():
+            data = {
+                k: v
+                for k, v in second.items()
+                if k not in {"manifest_sha256", "evidence_id"}
+            }
+            data["objects"] = {key: {"kind": "certificate", "source": "synthetic"}}
+            return data
+
+        with patch.object(
+            integration.shutil, "copyfileobj", side_effect=OSError("disk full")
+        ):
+            try:
+                integration.store_evidence(save(), base)
+            except OSError:
+                assert not list(root.glob(".pending-*"))
+                assert source.read_bytes() == original
+            else:
+                raise AssertionError("partial write accepted")
+        for mode in ("manifest", "file", "reference", "hash", "symlink"):
+            data = save()
+            data["files"] = [dict(data["files"][0])]
+            if mode == "reference":
+                data["files"][0]["signature"] = "absent.sig"
+            if mode == "hash":
+                data["files"][0]["sha256"] = "0" * 64
+            integration.store_evidence(data, base)
+            folder = root / data["evidence_id"]
+            if mode == "symlink":
+                (folder / key).unlink()
+                (folder / key).symlink_to(base / key)
+            if mode in ("file", "manifest"):
+                (folder / (key if mode == "file" else "manifest.json")).write_bytes(
+                    b"changed"
+                )
+            note.note = render_note(data, integration.RESULT_SEPARATOR)
+            before = note.note
+            with patch.object(
+                integration.Document.objects, "filter", return_value=[document]
+            ):
+                for fn, arg in (
+                    (integration.verify_evidence, document),
+                    (integration.check_duplicate, document.checksum),
+                ):
+                    try:
+                        fn(arg)
+                    except ParseError:
+                        assert note.note == before and source.read_bytes() == original
+                    else:
+                        raise AssertionError(f"accepted {mode}")
+        assert json.loads(before.split(integration.RESULT_SEPARATOR)[1])["schema"] == 2
+
+
 def verification_precedes_transaction():
     with TemporaryDirectory() as directory:
         source = Path(directory) / "fixture.zip"
@@ -187,7 +321,10 @@ def claimed_zip_survives_worker_failure():
             raise RuntimeError("synthetic commit failure")
 
         task = SimpleNamespace(run=worker, request=SimpleNamespace(id="synthetic-task"))
-        with override_settings(CONSUMPTION_DIR=inbox):
+        with (
+            override_settings(CONSUMPTION_DIR=inbox),
+            patch("paperless_esig.intake.check_duplicate"),
+        ):
             run = protect_consume_task(task)
             try:
                 run(input_doc)
@@ -303,6 +440,7 @@ def non_renderable_pdf_is_rejected():
 if __name__ == "__main__":
     failures = []
     for case in (
+        evidence_lifecycle,
         verification_precedes_transaction,
         reject_merge_in_both_directions,
         signed_source_cannot_be_merged,

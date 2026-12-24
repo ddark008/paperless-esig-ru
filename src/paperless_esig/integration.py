@@ -3,12 +3,16 @@
 import hashlib
 import json
 import os
+import re
+import shutil
+import stat
 import subprocess
 import sys
 from datetime import datetime
 from functools import wraps
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from uuid import uuid4
 
 import magic
 from django.conf import settings
@@ -18,9 +22,15 @@ from documents.parsers import ParseError
 from documents.signals.handlers import add_to_index
 from filelock import FileLock
 
-from paperless_esig.bundle import digest
+from paperless_esig.bundle import digest, open_bundle
 from paperless_esig.parser import ZIP
-from paperless_esig.verify import REPORT_PREFIX, ReportTooLarge, render_note
+from paperless_esig.verify import (
+    LOCAL_TAG,
+    REPORT_PREFIX,
+    ReportTooLarge,
+    bundle_files,
+    render_note,
+)
 
 FIELDS = {
     "signature": ("ЭП: подпись", ("проверена", "неверна")),
@@ -28,7 +38,8 @@ FIELDS = {
     "revocation": ("ЭП: отзыв", ("не отозван", "отозван")),
 }
 DATE_FIELD = "ЭП: дата проверки"
-TAGS = ("ЭП: проверена", "ЭП: не удалось проверить", "ЭП: ошибка")
+TAGS = ("ЭП: проверена", "ЭП: не удалось проверить", "ЭП: ошибка", LOCAL_TAG)
+LOCAL_COLOR = "#ffda44"
 TAG_PROPERTIES = {
     "owner": None,
     "tn_parent": None,
@@ -58,13 +69,17 @@ def definitions(*, create=False):
     for name in TAGS:
         found = list(Tag.objects.filter(name=name)[:2])
         if not found and create:
-            found = [Tag.objects.create(name=name, **TAG_PROPERTIES)]
+            color = {"color": LOCAL_COLOR} if name == LOCAL_TAG else {}
+            found = [Tag.objects.create(name=name, **TAG_PROPERTIES, **color)]
         if len(found) != 1 or any(
             getattr(found[0], key) != value for key, value in TAG_PROPERTIES.items()
         ):
             raise ValueError(
                 f"Тег {name} отсутствует или конфликтует с настройками расширения"
             )
+        if create and name == LOCAL_TAG and found[0].color != LOCAL_COLOR:
+            found[0].color = LOCAL_COLOR
+            found[0].save(update_fields=["color"])
         tags[name] = found[0]
     return fields, tags
 
@@ -91,6 +106,120 @@ def field_values(result):
     return values
 
 
+def evidence_root():
+    root = Path(settings.DATA_DIR) / "esig-evidence"
+    if root.parent.resolve() != root.parent.absolute():
+        raise ParseError("Символическая ссылка в DATA_DIR")
+    root.mkdir(mode=0o700, exist_ok=True)
+    require_private(root, directory=True)
+    return root
+
+
+def require_private(path, *, directory=False):
+    info = path.lstat()
+    expected = stat.S_IFDIR | 0o700 if directory else stat.S_IFREG | 0o600
+    if (
+        info.st_uid != os.geteuid()
+        or info.st_mode != expected
+        or (not directory and info.st_nlink != 1)
+    ):
+        raise ParseError("Проверьте владельца и права доступа к доказательствам ЭП")
+
+
+def evidence_file(folder, key):
+    if not re.fullmatch("[0-9a-f]{64}", key):
+        raise ParseError("Неверный идентификатор доказательства")
+    return folder / key
+
+
+def validate_files(folder, result):
+    require_private(folder, directory=True)
+    manifest = folder / "manifest.json"
+    require_private(manifest)
+    if digest(manifest) != result["manifest_sha256"]:
+        raise ParseError("Нарушена целостность манифеста ЭП")
+    expected = {k: v for k, v in result.items() if k != "manifest_sha256"}
+    if json.loads(manifest.read_bytes()) != expected:
+        raise ParseError("Манифест ЭП расходится с отчётом")
+    for key in result["objects"]:
+        path = evidence_file(folder, key)
+        require_private(path)
+        if digest(path) != key:
+            raise ParseError("Нарушена целостность доказательства ЭП")
+
+
+def store_evidence(result, objects):
+    root = evidence_root()
+    key = uuid4().hex
+    result["evidence_id"] = key
+    pending = root / (".pending-" + key)
+    final = root / key
+    manifest = json.dumps(result, ensure_ascii=False, sort_keys=True).encode()
+    result["manifest_sha256"] = hashlib.sha256(manifest).hexdigest()
+    render_note(result, RESULT_SEPARATOR)
+    size = sum(evidence_file(objects, k).stat().st_size for k in result["objects"])
+    if shutil.disk_usage(root).free < size + len(manifest):
+        raise ParseError("Недостаточно места для доказательств ЭП")
+    pending.mkdir(mode=0o700)
+    try:
+        for name in [*result["objects"], "manifest.json"]:
+            with (pending / name).open("xb") as out:
+                os.fchmod(out.fileno(), 0o600)
+                if name == "manifest.json":
+                    out.write(manifest)
+                else:
+                    with evidence_file(objects, name).open("rb") as src:
+                        shutil.copyfileobj(src, out)
+                out.flush()
+                os.fsync(out.fileno())
+        validate_files(pending, result)
+        with FileLock(root / ".publish.lock", timeout=10):
+            if os.path.lexists(final):
+                raise ParseError("Идентификатор набора ЭП уже занят")
+            pending.rename(final)
+    finally:
+        if pending.exists():
+            shutil.rmtree(pending)
+
+
+def verify_evidence(document):
+    """Check the stored bytes, including the actual source, without re-evaluating trust."""
+    try:
+        notes = list(document.notes.filter(note__startswith=REPORT_PREFIX)[:2])
+        if len(notes) != 1:
+            raise ParseError("Отсутствует однозначный отчёт ЭП")
+        result = json.loads(notes[0].note.split(RESULT_SEPARATOR, 1)[1])
+        key = result["evidence_id"]
+        if not re.fullmatch("[0-9a-f]{32}", key) or result["schema"] != 2:
+            raise ParseError("Неверный идентификатор набора ЭП")
+        validate_files(evidence_root() / key, result)
+        with TemporaryDirectory(dir=settings.SCRATCH_DIR) as scratch:
+            bundle = open_bundle(document.source_path, Path(scratch))
+            if (
+                not (bundle.original_hash == document.checksum == result["zip_sha256"])
+                or bundle_files(bundle) != result["files"]
+            ):
+                raise ParseError("Нарушена целостность оригинала ЭП")
+        return key
+    except (OSError, ValueError, KeyError, TypeError, IndexError) as error:
+        raise ParseError("Набор доказательств ЭП повреждён или недоступен") from error
+
+
+def check_duplicate(checksum):
+    for document in Document.objects.filter(checksum=checksum, mime_type=ZIP):
+        verify_evidence(document)
+
+
+def reconcile():
+    """Run after stopping imports. Never delete unlinked evidence."""
+    linked = set()
+    for document in Document.objects.filter(mime_type=ZIP).iterator():
+        linked.add(verify_evidence(document))
+    return sorted(
+        p.name for p in evidence_root().iterdir() if p.is_dir() and p.name not in linked
+    )
+
+
 def verify_original(original_file):
     with TemporaryDirectory(dir=settings.SCRATCH_DIR) as directory:
         report = Path(directory) / "report.json"
@@ -115,6 +244,7 @@ def verify_original(original_file):
         result = json.loads(report.read_text())
         if "bundle_error" in result:
             raise ParseError(result["bundle_error"])
+        store_evidence(result, Path(directory) / "objects")
         return result
 
 
@@ -212,6 +342,7 @@ def on_consumed(sender, document, original_file, **kwargs):
                     for k, v in expected[f.field_id].items()
                 )
             ):
+                verify_evidence(document)
                 return
         raise ParseError(
             "В карточке уже есть неполный или другой результат проверки ЭП"
