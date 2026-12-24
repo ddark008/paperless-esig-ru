@@ -25,7 +25,7 @@ all_volumes = [*volumes.values(), trust]
 mounts = [
     arg
     for name, volume in volumes.items()
-    for arg in ("-v", f"{volume}:/usr/src/paperless/{name}:U")
+    for arg in ("-v", f"{volume}:/usr/src/paperless/{name}")
 ]
 credentials = {"username": "esig-release", "password": secrets.token_urlsafe(18)}
 env = {
@@ -51,6 +51,24 @@ def podman(*cmd, stdin=None, check=True):
     return (
         result.stdout + result.stderr if cmd[0] == "logs" else result.stdout
     ).strip()
+
+
+def create_data_volume(name):
+    # Podman 4 on Ubuntu can leave a fresh named volume root-owned with :U.
+    podman("volume", "create", name)
+    podman(
+        "run",
+        "--rm",
+        "--network",
+        "none",
+        "-v",
+        f"{name}:/test-data",
+        "--entrypoint",
+        "chown",
+        args.image,
+        "1040:1040",
+        "/test-data",
+    )
 
 
 def app_env(extension):
@@ -207,8 +225,9 @@ try:
         == args.platform
     )
     podman("network", "create", "--internal", network)
-    for volume in all_volumes:
-        podman("volume", "create", volume)
+    podman("volume", "create", trust)
+    for volume in volumes.values():
+        create_data_volume(volume)
     podman(
         "run",
         "-d",
@@ -337,8 +356,8 @@ try:
     mounts.clear()
     for name, old in volumes.items():
         new = old + "-restored"
-        podman("volume", "create", new)
         all_volumes.append(new)
+        create_data_volume(new)
         podman(
             "run",
             "--rm",
@@ -349,7 +368,7 @@ try:
             "-v",
             f"{old}:/old:ro",
             "-v",
-            f"{new}:/new:U",
+            f"{new}:/new",
             "--entrypoint",
             "cp",
             args.image,
@@ -357,7 +376,7 @@ try:
             "/old/.",
             "/new/",
         )
-        mounts.extend(["-v", f"{new}:/usr/src/paperless/{name}:U"])
+        mounts.extend(["-v", f"{new}:/usr/src/paperless/{name}"])
     token = None
     url = start(args.image, True)
     token = authenticate()
