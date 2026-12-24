@@ -1708,7 +1708,7 @@ def test_download_uses_pinned_ip_and_tls(monkeypatch):
     response.getheader.side_effect = lambda name, default=None: default
     response.read.side_effect = [b"ok", b""]
     output = io.BytesIO()
-    url = "https://synthetic.invalid/list?q=1"
+    url = "https://synthetic.invalid/list%20а?q=1&b=%2B"
     assert network.request(url, "GET", b"", output, 2, 1)["bytes"] == 2
     assert output.getvalue() == b"ok"
     client.assert_called_once_with(ip, 443, timeout=3)
@@ -1717,7 +1717,10 @@ def test_download_uses_pinned_ip_and_tls(monkeypatch):
     context.wrap_socket.assert_called_once_with(
         sock, server_hostname="synthetic.invalid"
     )
-    assert client.return_value.request.call_args.args == ("GET", "/list?q=1")
+    assert client.return_value.request.call_args.args == (
+        "GET",
+        "/list%20%D0%B0?q=1&b=%2B",
+    )
     sock.getpeername.return_value = ("1.1.1.1", 443)
     assert (
         network.request(url, "GET", b"", output, 2, 1)["error"] == "ADDRESS_FORBIDDEN"
@@ -1725,10 +1728,11 @@ def test_download_uses_pinned_ip_and_tls(monkeypatch):
     client.return_value.request.assert_called_once()
 
 
-def test_child_rejects_ambiguous_path_and_cleans_up(tmp_path):
+@pytest.mark.parametrize("path", ["//ambiguous", "/%2e%2e/list", "/a%2fb", "/a%5cb"])
+def test_child_rejects_ambiguous_path_and_cleans_up(tmp_path, path):
     from paperless_esig.network import FetchError, Network
 
     network = Network(tmp_path, float("inf"))
     with pytest.raises(FetchError, match="URL_FORBIDDEN"):
-        network.fetch("https://synthetic.invalid//ambiguous", 100)
+        network.fetch("https://synthetic.invalid" + path, 100)
     assert not list(tmp_path.iterdir())

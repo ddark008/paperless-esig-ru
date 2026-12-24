@@ -18,7 +18,7 @@ import threading
 import time
 from pathlib import Path
 from typing import BinaryIO
-from urllib.parse import urljoin, urlsplit
+from urllib.parse import quote, unquote, urljoin, urlsplit
 
 
 class FetchError(ValueError):
@@ -41,6 +41,10 @@ def destination(url: str):
         or parsed.port not in {None, 80 if parsed.scheme == "http" else 443}
     ):
         raise FetchError("URL_FORBIDDEN")
+    for segment in parsed.path.split("/"):
+        decoded = unquote(segment)
+        if decoded in {".", ".."} or "/" in decoded or "\\" in decoded:
+            raise FetchError("URL_FORBIDDEN")
     host = parsed.hostname.encode("idna").decode("ascii")
     return parsed, host, parsed.port or (443 if parsed.scheme == "https" else 80)
 
@@ -126,11 +130,14 @@ def request(
                 }
                 if method == "POST":
                     headers["Content-Type"] = "application/ocsp-request"
+                # Preserve existing escapes and query separators in signed URLs.
+                safe = "/%:@!$&'()*+,;="
+                target = "/" + quote(parsed.path.removeprefix("/"), safe=safe)
+                if parsed.query:
+                    target += "?" + quote(parsed.query, safe=safe + "?")
                 connection.request(
                     method,
-                    "/"
-                    + parsed.path.removeprefix("/")
-                    + ("?" + parsed.query if parsed.query else ""),
+                    target,
                     body=body if method == "POST" else None,
                     headers=headers,
                 )
