@@ -5,8 +5,14 @@ description = "Detached CMS/CAdES signatures in ZIP bundles for Paperless-ngx"
 readme = "README.md"
 requires-python = ">=3.11"
 license = "GPL-3.0-or-later"
+license-files = ["LICENSE"]
 authors = [{ name = "Exerra" }, { name = "Paperless ESig RU contributors" }]
 dependencies = ["asn1crypto>=1.5.1,<2"]
+
+[project.urls]
+Repository = "https://github.com/ddark008/paperless-esig-ru"
+Issues = "https://github.com/ddark008/paperless-esig-ru/issues"
+Releases = "https://github.com/ddark008/paperless-esig-ru/releases"
 
 [project.entry-points."paperless_ngx.parsers"]
 esig = "paperless_esig.parser:ESigDocumentParser"
@@ -14,6 +20,9 @@ esig = "paperless_esig.parser:ESigDocumentParser"
 [build-system]
 requires = ["hatchling>=1.27"]
 build-backend = "hatchling.build"
+
+[tool.hatch.build.targets.sdist]
+include = ["/src", "/README.md", "/LICENSE", "/pyproject.toml"]
 
 [tool.hatch.build.targets.wheel]
 packages = ["src/paperless_esig"]

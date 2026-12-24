@@ -22,7 +22,7 @@ RUN git clone https://github.com/gost-engine/engine.git /tmp/gost && \
 
 FROM runtime
 COPY --from=gost /out/gost.so /tmp/esig-gost.so
-COPY pyproject.toml README.md /tmp/esig/
+COPY pyproject.toml README.md LICENSE /tmp/esig/
 COPY src /tmp/esig/src
 RUN install -m 755 /tmp/esig-gost.so "$(openssl version -e | cut -d '"' -f2)/gost.so" && \
     uv pip install --system --no-python-downloads /tmp/esig && \

@@ -4,7 +4,19 @@
 
 ## Установка
 
-Соберите образ для архитектуры сервера.
+### Готовый образ для AMD64 и ARM64
+
+Для Paperless 3.6.3 в Compose замените образ сервиса Paperless. Сохраните тома, пользователя и запуск через `/init`. Перед обновлением сделайте согласованную копию БД, media и DATA_DIR.
+
+```yaml
+image: ghcr.io/ddark008/paperless-esig-ru:3.6.3-esig0.2.0
+```
+
+Если в Compose уже задан `PAPERLESS_APPS`, добавьте `paperless_esig` через запятую. Например, для Dex оставьте `allauth.socialaccount.providers.openid_connect,paperless_esig`. Если переменная отсутствует, образ включает расширение сам. Пересоздайте сервис, проверьте вход и строку `Loaded third-party parser` с именем Paperless ESig RU в журнале. Для проверки используйте синтетический ZIP.
+
+### Сборка из исходников
+
+Соберите образ из репозитория для архитектуры сервера.
 
 ```sh
 podman build --platform linux/amd64 --format docker -t paperless-esig-ru:0.2.0 .
@@ -13,7 +25,11 @@ podman save --format docker-archive -o paperless-esig-ru-0.2.0.tar paperless-esi
 
 Перенесите TAR на сервер и выполните `docker load -i paperless-esig-ru-0.2.0.tar`. Укажите новый образ в Compose и сохраните тома. Сохраните UID и запуск через `/init`. Добавьте `paperless_esig` к существующим приложениям в `PAPERLESS_APPS`. Bootstrap создаёт поля и теги после миграций, переиспользует совместимые и останавливает запуск при конфликте. Сценарий проверки собранного образа запускается через `make release-test`. Для проверки ГОСТ CAdES-BES стенд подключает отдельный том с тестовым корнем только для чтения. Рабочий образ сохраняет исходный набор корней.
 
-### Установка wheel
+### Python-пакет
+
+Скачайте wheel из [GitHub Releases](https://github.com/ddark008/paperless-esig-ru/releases) и сверьте SHA-256 с `SHA256SUMS`. После публикации версии в PyPI её можно установить в окружении Paperless командой `uv pip install paperless-esig-ru==0.2.0`. Python-пакет не устанавливает Paperless, OpenSSL и движок ГОСТ. Не устанавливайте одновременно с другим парсером, использующим модуль `paperless_esig`.
+
+### Сборка и установка wheel
 
 Соберите wheel командой `uv build --wheel` и установите его в окружение Python самого Paperless, например `uv pip install dist/paperless_esig_ru-0.2.0-py3-none-any.whl`. Нужны OpenSSL 3.x от 3.0.22 и gost-engine в каталоге `openssl version -e`. Добавьте `paperless_esig` в список `PAPERLESS_APPS` через запятую. Выполните `manage.py migrate`, затем `manage.py esig_bootstrap` перед запуском процессов. Установите один пакет расширения, `paperless-esig-ru`.
 
