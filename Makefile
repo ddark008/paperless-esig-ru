@@ -4,7 +4,7 @@ test:
 	uv run pytest
 
 image:
-	podman build --format docker -t paperless-esig-ru:0.2.0 .
+	podman build --format docker -t paperless-esig-ru:0.3.0 .
 
 integration-test:
 	podman run --rm --network none --entrypoint python3 \
@@ -16,7 +16,7 @@ integration-test:
 		-c 'import os, runpy; os.environ["DJANGO_SETTINGS_MODULE"]="paperless.settings"; import django; django.setup(); runpy.run_path("/tests/paperless_regressions.py", run_name="__main__")'
 
 PLATFORM ?= linux/amd64
-IMAGE ?= localhost/paperless-esig-ru:0.2.0
+IMAGE ?= localhost/paperless-esig-ru:0.3.0
 PAPERLESS_BASE ?= ghcr.io/paperless-ngx/paperless-ngx:3.6.3
 
 release-test:

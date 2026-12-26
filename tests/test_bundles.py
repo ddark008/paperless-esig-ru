@@ -247,7 +247,7 @@ def test_multiple_signers_report_independently(tmp_path, monkeypatch):
         "fail", "CERTIFICATE_TIME_INVALID"
     )
     assert row["certificate"]["status"] == "fail"
-    assert report["tag"] == "ЭП: ошибка"
+    assert report["tag"] == "ЭП: не удалось проверить"
 
     with monkeypatch.context() as ctx:
 
@@ -308,7 +308,7 @@ def test_multiple_signers_report_independently(tmp_path, monkeypatch):
                 ),
             },
         )
-        assert evaluate("key", both.dump())["tag"] == "ЭП: проверена локально"
+        assert evaluate("key", both.dump())["tag"] == "ЭП: проверена с замечаниями"
         ctx.setattr(
             verify,
             "qualification",
@@ -329,7 +329,7 @@ def test_multiple_signers_report_independently(tmp_path, monkeypatch):
                 [],
             ),
         )
-        assert evaluate("status", both.dump())["tag"] == "ЭП: проверена локально"
+        assert evaluate("status", both.dump())["tag"] == "ЭП: проверена с замечаниями"
     for i in range(2):
         changed = both.copy()
         changed["content"]["signer_infos"][i]["signature_algorithm"]["algorithm"] = (
@@ -446,8 +446,8 @@ def assert_verifier_requests(tmp_path, path, root, monkeypatch):
         ctx.setattr(verify, "_crl_urls", lambda c: [endpoint + "crl"])
         ctx.setattr(type(root), "ocsp_urls", property(lambda c: [endpoint + "ocsp"]))
         for name, roots, expected in (
-            ("missing-root", [], "ЭП: не удалось проверить"),
-            ("offline-fallback", [(root, "synthetic")], "ЭП: проверена локально"),
+            ("missing-root", [], "ЭП: проверена с замечаниями"),
+            ("offline-fallback", [(root, "synthetic")], "ЭП: проверена с замечаниями"),
         ):
             work = tmp_path / name
             work.mkdir()
@@ -585,7 +585,7 @@ def test_pinned_certificate_chain_without_revocation_evidence(tmp_path, monkeypa
         "revocation": "unknown",
     }
     assert result["signers"][0]["current"]["checks"]["trust"]["status"] == "pass"
-    assert result["tag"] == "ЭП: ошибка"
+    assert result["tag"] == "ЭП: проверена с замечаниями"
 
     openssl(
         "cms",
@@ -609,27 +609,35 @@ def test_pinned_certificate_chain_without_revocation_evidence(tmp_path, monkeypa
         cades,
         {"signed.pdf": PDF, "signed.pdf.sig": (tmp_path / "cades.der").read_bytes()},
     )
-    from paperless_esig.verify import locally_verified, render_note, state
+    from paperless_esig.verify import classify, render_note, state
 
     monkeypatch.delenv("PAPERLESS_ESIG_NETWORK", raising=False)
     local = check(path, work, roots=[(root, "synthetic fixture")])
     row = local["signers"][0]
     assert row["profile"] == "CAdES-BES"
-    assert local["tag"] == "ЭП: проверена локально"
+    assert local["tag"] == "ЭП: проверена с замечаниями"
     assert_verifier_requests(tmp_path, path, root, monkeypatch)
     assert (
         local["summary"]["certificate"] == local["summary"]["revocation"] == "unknown"
     )
     assert "Полное доверие не подтверждено" in render_note(local, "\n")
+    assert "Метка времени — отсутствует" in render_note(local, "\n")
     for reason in ("REVOCATION_CONFLICT", "CHECK_TIMEOUT", "NO_TRUSTED_CHAIN"):
-        assert not locally_verified({**row, "revocation": state("unknown", reason)})
-    assert not locally_verified(
-        {**row, "current": {**row["current"], "evidence": [state("fail", "REVOKED")]}}
-    )
+        assert (
+            classify([{**row, "revocation": state("unknown", reason)}], False)
+            == "ЭП: проверена с замечаниями"
+        )
+
+    conflicting = {
+        **row,
+        "current": {**row["current"], "evidence": [state("fail", "REVOKED")]},
+    }
+    assert classify([conflicting], False) == "ЭП: проверена с замечаниями"
     for stage in ("trust", "purpose", "validity"):
         checks = {**row["current"]["checks"], stage: state("unknown", "UNAVAILABLE")}
-        assert not locally_verified(
-            {**row, "current": {**row["current"], "checks": checks}}
+        assert (
+            classify([{**row, "current": {**row["current"], "checks": checks}}], False)
+            == "ЭП: проверена с замечаниями"
         )
 
     from types import SimpleNamespace
@@ -647,7 +655,7 @@ def test_pinned_certificate_chain_without_revocation_evidence(tmp_path, monkeypa
         scratch = tmp_path / "expired"
         scratch.mkdir()
         expired = check(path, scratch, roots=[(root, "synthetic")])
-        assert expired["tag"] == "ЭП: ошибка"
+        assert expired["tag"] == "ЭП: проверена с замечаниями"
         assert "вне срока действия сертификата" in render_note(expired, "\n")
         assert expired["partial"]
         assert expired["signers"][0]["certificate"] == state(
@@ -678,7 +686,7 @@ def test_pinned_certificate_chain_without_revocation_evidence(tmp_path, monkeypa
     current = tmp_path / "broken-chain-current"
     current.mkdir()
     untrusted = check(archive, current, roots=[(root, "synthetic")])
-    assert untrusted["partial"] and untrusted["tag"] == "ЭП: не удалось проверить"
+    assert untrusted["partial"] and untrusted["tag"] == "ЭП: проверена с замечаниями"
     assert untrusted["signers"][0]["current"]["checks"]["validity"]["status"] == "pass"
     with monkeypatch.context() as ctx:
         ctx.setattr(verify, "datetime", SimpleNamespace(now=lambda tz: expires))
@@ -687,7 +695,7 @@ def test_pinned_certificate_chain_without_revocation_evidence(tmp_path, monkeypa
     assert result["signature"]["status"] == "pass"
     assert result["certificate"] == state("fail", "CERTIFICATE_TIME_INVALID")
     assert result["current"]["checks"]["trust"] == state("unknown", "CHAIN_UNREADABLE")
-    assert report["partial"] and report["tag"] == "ЭП: ошибка"
+    assert report["partial"] and report["tag"] == "ЭП: проверена с замечаниями"
 
     signer = signed["content"]["signer_infos"][0]
     openssl(
@@ -826,7 +834,7 @@ def test_pinned_certificate_chain_without_revocation_evidence(tmp_path, monkeypa
             assert "CMS_CRLS_UNREADABLE" in item["warnings"]
             assert item["signature"]["status"] == ("fail" if changed else "pass")
         assert report["tag"] == (
-            "ЭП: ошибка" if changed else "ЭП: не удалось проверить"
+            "ЭП: ошибка" if changed else "ЭП: проверена с замечаниями"
         )
 
     trusted = signed.copy()
@@ -835,8 +843,8 @@ def test_pinned_certificate_chain_without_revocation_evidence(tmp_path, monkeypa
     case.mkdir()
     archive, scratch = pack(case, {"signed.pdf": PDF, "signed.pdf.sig": trusted.dump()})
     partial = check(archive, scratch, roots=[(root, "synthetic")])
-    assert locally_verified(partial["signers"][0])
-    assert partial["partial"] and partial["tag"] == "ЭП: не удалось проверить"
+    assert partial["signers"][0]["signature"]["status"] == "pass"
+    assert partial["partial"] and partial["tag"] == "ЭП: проверена с замечаниями"
 
     real_crl = Verifier._crl
 
@@ -885,7 +893,7 @@ def test_pinned_certificate_chain_without_revocation_evidence(tmp_path, monkeypa
         )
         assert report["summary"]["signature"] == ("fail" if changed else "pass")
         assert report["tag"] == (
-            "ЭП: ошибка" if changed else "ЭП: не удалось проверить"
+            "ЭП: ошибка" if changed else "ЭП: проверена с замечаниями"
         )
 
     for first, second, status in [
@@ -1000,7 +1008,7 @@ def test_pinned_certificate_chain_without_revocation_evidence(tmp_path, monkeypa
     ] * 65
     incomplete = check_token("oversized-crls", oversized)
     assert incomplete["partial"]
-    assert incomplete["tag"] == "ЭП: не удалось проверить"
+    assert incomplete["tag"] == "ЭП: проверена с замечаниями"
     assert incomplete["signers"][0]["warnings"] == ["TIMESTAMP_CRLS_UNREADABLE"]
 
     invalid = token.copy()
@@ -1010,6 +1018,7 @@ def test_pinned_certificate_chain_without_revocation_evidence(tmp_path, monkeypa
     assert rejected["signers"][0]["time_basis"] == "current"
     assert rejected["signers"][0]["revocation"]["status"] == "fail"
     assert rejected["tag"] == "ЭП: ошибка"
+    assert "Метка времени — отклонена" in render_note(rejected, "\n")
 
     missing = token.copy()
     missing["content"]["encap_content_info"]["content"] = None
@@ -1111,7 +1120,7 @@ def test_pinned_certificate_chain_without_revocation_evidence(tmp_path, monkeypa
             assert row["historical"]["status"] == "unknown"
             assert row["time_basis"] == "current"
             assert row["certificate"]["status"] == "fail"
-            assert result["tag"] == "ЭП: ошибка"
+            assert result["tag"] == "ЭП: проверена с замечаниями"
     with_crls(leaf_crl, root_crl)
 
     # A separate root keeps document CA revocation independent of TSA trust.
@@ -1216,7 +1225,7 @@ def test_pinned_certificate_chain_without_revocation_evidence(tmp_path, monkeypa
         assert result["historical"]["revocation"]["status"] == expected
         assert result["revocation"]["status"] == expected
         assert report["tag"] == (
-            "ЭП: ошибка" if expected == "fail" else "ЭП: проверена локально"
+            "ЭП: ошибка" if expected == "fail" else "ЭП: проверена с замечаниями"
         )
 
     def check_tsa_delegate(no_check):
@@ -1480,7 +1489,7 @@ def test_attribute_matrix_with_real_signatures(tmp_path, monkeypatch):
         assert row["attributes"]["status"] == ("fail" if missing else "unknown")
         assert row["signature"]["status"] == ("unknown" if missing else "pass")
         assert report["tag"] == (
-            "ЭП: ошибка" if missing else "ЭП: не удалось проверить"
+            "ЭП: не удалось проверить" if missing else "ЭП: проверена с замечаниями"
         )
         if not missing:
             assert (
@@ -1521,7 +1530,11 @@ def test_attribute_matrix_with_real_signatures(tmp_path, monkeypatch):
         assert isolated["summary"]["attributes"] == (
             "unknown" if component == "attributes" else "pass"
         )
-        assert isolated["tag"] == "ЭП: ошибка"
+        assert isolated["tag"] == (
+            "ЭП: не удалось проверить"
+            if component == "one_signer"
+            else "ЭП: проверена с замечаниями"
+        )
 
     # Fail just one OpenSSL operation and keep all independent evidence.
     run = verify.OpenSSL.run
@@ -1546,7 +1559,11 @@ def test_attribute_matrix_with_real_signatures(tmp_path, monkeypatch):
         assert failed["summary"]["attributes"] == (
             "unknown" if command == "dgst" else "pass"
         )
-        assert failed["tag"] == "ЭП: ошибка"
+        assert failed["tag"] == (
+            "ЭП: не удалось проверить"
+            if command == "cms"
+            else "ЭП: проверена с замечаниями"
+        )
 
     for name in ("content_type", "message_digest"):
         attrs = cms.ContentInfo.load(original)["content"]["signer_infos"][0][
@@ -1639,7 +1656,11 @@ def test_attribute_matrix_with_real_signatures(tmp_path, monkeypatch):
             == expected
         ), (mode, result["signers"])
         assert result["tag"] == (
-            "ЭП: ошибка" if "fail" in expected else "ЭП: не удалось проверить"
+            "ЭП: ошибка"
+            if mode == "wrong"
+            else "ЭП: не удалось проверить"
+            if expected[0] == "unknown"
+            else "ЭП: проверена с замечаниями"
         )
         assert result["signers"][0]["time_basis"] == "current"
         if mode in ("wrong", "noess", "missing"):
@@ -1663,9 +1684,7 @@ def test_attribute_matrix_with_real_signatures(tmp_path, monkeypatch):
             assert absent["summary"]["attributes"] == (
                 "unknown" if mode == "ok" else "fail"
             )
-            assert absent["tag"] == (
-                "ЭП: не удалось проверить" if mode == "ok" else "ЭП: ошибка"
-            )
+            assert absent["tag"] == ("ЭП: не удалось проверить")
             if mode == "ok":
                 altered = evaluate("altered-no-cert", detached.dump(), PDF + b"!")
                 assert altered["summary"]["binding"] == "unknown"
@@ -1680,7 +1699,9 @@ def test_attribute_matrix_with_real_signatures(tmp_path, monkeypatch):
             assert changed["summary"]["signature"] == (
                 "unknown" if mode == "missing" else "fail"
             )
-            assert changed["tag"] == "ЭП: ошибка"
+            assert changed["tag"] == (
+                "ЭП: ошибка" if mode == "direct" else "ЭП: не удалось проверить"
+            )
     data["content"]["signer_infos"] = []
     assert evaluate("empty", data.dump())["tag"] == "ЭП: не удалось проверить"
 
@@ -1738,3 +1759,100 @@ def test_child_rejects_ambiguous_path_and_cleans_up(tmp_path, path):
     with pytest.raises(FetchError, match="URL_FORBIDDEN"):
         network.fetch("https://synthetic.invalid" + path, 100)
     assert not list(tmp_path.iterdir())
+
+
+def test_private_key_period():
+    from datetime import UTC, datetime, timedelta
+
+    from asn1crypto import x509
+
+    from paperless_esig.verify import key_period
+
+    start = datetime(2026, 1, 1, tzinfo=UTC)
+    second = timedelta(seconds=1)
+    end = start + timedelta(days=7)
+
+    def check_period(bounds, at=start):
+        ext = x509.Extension(
+            {"extn_id": "private_key_usage_period", "extn_value": bounds}
+        )
+        cert = {
+            "tbs_certificate": {
+                "extensions": x509.Extensions.load(x509.Extensions([ext]).dump())
+            }
+        }
+        return key_period(cert, at)["status"]
+
+    both = {"not_before": start, "not_after": end}
+    assert [
+        check_period(both, t)
+        for t in (
+            start - second,
+            start,
+            start + second,
+            end - second,
+            end,
+            end + second,
+        )
+    ] == ["fail", "pass", "pass", "pass", "fail", "fail"]
+    assert check_period({"not_before": start}, end) == "pass"
+    assert check_period({"not_after": end}, start - second) == "pass"
+    assert check_period({"not_after": start, "not_before": end}) == "unknown"
+    assert (
+        key_period({"tbs_certificate": {"extensions": []}}, start)["status"]
+        == "unknown"
+    )
+
+
+def test_archive_policy():
+    from paperless_esig.verify import STAGES, classify, state
+
+    ok = state("pass", "TEST")
+    unknown = state("unknown", "TEST")
+    fail = state("fail", "TEST")
+    checks = dict.fromkeys(("trust", "purpose", "validity", "key_period"), ok)
+    checks["accreditation"] = unknown
+    row = {
+        **dict.fromkeys(STAGES, ok),
+        "time_basis": "current",
+        "current": {"checks": checks},
+    }
+    assert classify([row], False) == "ЭП: проверена"
+    for key in ("timestamp", "attributes", "binding", "revocation"):
+        assert classify([{**row, key: unknown}], False) == "ЭП: проверена с замечаниями"
+    for key in ("validity", "key_period"):
+        assessment = {"checks": {**checks, key: fail}}
+        expired = {**row, "certificate": fail, "current": assessment}
+        assert classify([expired], False) == "ЭП: проверена с замечаниями"
+        assert (
+            classify(
+                [
+                    {
+                        **expired,
+                        "historical": assessment,
+                        "time_basis": "trusted_timestamp",
+                    }
+                ],
+                False,
+            )
+            == "ЭП: ошибка"
+        )
+    assert (
+        classify(
+            [{**row, "current": {"checks": {**checks, "accreditation": fail}}}], False
+        )
+        == "ЭП: ошибка"
+    )
+    usage = state("fail", "CERTIFICATE_USAGE_INVALID")
+    wrong_usage = {
+        **row,
+        "time_basis": "trusted_timestamp",
+        "certificate": usage,
+        "historical": {"checks": {**checks, "trust": usage}},
+    }
+    assert classify([wrong_usage], False) == "ЭП: проверена с замечаниями"
+    incomplete = {**row, "signature": unknown}
+    revoked = {**row, "revocation": fail}
+    assert classify([row, incomplete], True) == "ЭП: не удалось проверить"
+    for rows in ([revoked, incomplete], [incomplete, revoked]):
+        assert classify(rows, True) == "ЭП: ошибка"

@@ -401,7 +401,17 @@ def test_conflict_and_budget_are_order_independent(tmp_path, monkeypatch):
     for first, second in [("pass", "fail"), ("fail", "pass")]:
         assert decide([], 90)[0]["status"] == "unknown"
         assert decide([first], 90)[0]["status"] == first
-        assert decide([first, second], 90)[0]["reason"] == "REVOCATION_CONFLICT"
+        conflict, _ = decide([first, second], 90)
+        assert conflict == verify.state("unknown", "REVOCATION_CONFLICT")
+        ok = verify.state("pass", "TEST")
+        checks = dict.fromkeys(("validity", "trust", "purpose", "key_period"), ok)
+        row = {
+            **dict.fromkeys(verify.STAGES, ok),
+            "current": {"checks": checks},
+            "time_basis": "current",
+            "revocation": conflict,
+        }
+        assert verify.classify([row], False) == "ЭП: проверена с замечаниями"
         result, answers = decide([first, second], 1)
         assert result == verify.state("unknown", "CHECK_TIMEOUT")
         assert [a["status"] for a in answers] == [first]

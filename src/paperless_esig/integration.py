@@ -39,6 +39,8 @@ FIELDS = {
 }
 DATE_FIELD = "ЭП: дата проверки"
 TAGS = ("ЭП: проверена", "ЭП: не удалось проверить", "ЭП: ошибка", LOCAL_TAG)
+LEGACY_TAG = "ЭП: проверена локально"
+HISTORY_PREFIX = "Архив ЭП / "
 LOCAL_COLOR = "#ffda44"
 TAG_PROPERTIES = {
     "owner": None,
@@ -67,7 +69,8 @@ def definitions(*, create=False):
         fields[name] = field
     tags = {}
     for name in TAGS:
-        found = list(Tag.objects.filter(name=name)[:2])
+        names = [name, LEGACY_TAG] if name == LOCAL_TAG else [name]
+        found = list(Tag.objects.filter(name__in=names)[:2])
         if not found and create:
             color = {"color": LOCAL_COLOR} if name == LOCAL_TAG else {}
             found = [Tag.objects.create(name=name, **TAG_PROPERTIES, **color)]
@@ -77,10 +80,16 @@ def definitions(*, create=False):
             raise ValueError(
                 f"Тег {name} отсутствует или конфликтует с настройками расширения"
             )
-        if create and name == LOCAL_TAG and found[0].color != LOCAL_COLOR:
+        if (
+            create
+            and name == LOCAL_TAG
+            and (found[0].name != name or found[0].color != LOCAL_COLOR)
+        ):
+            found[0].name = name
             found[0].color = LOCAL_COLOR
-            found[0].save(update_fields=["color"])
+            found[0].save(update_fields=["name", "color"])
         tags[name] = found[0]
+    tags[LEGACY_TAG] = tags[LOCAL_TAG]
     return fields, tags
 
 
@@ -182,27 +191,36 @@ def store_evidence(result, objects):
             shutil.rmtree(pending)
 
 
-def verify_evidence(document):
-    """Check the stored bytes, including the actual source, without re-evaluating trust."""
+def verified_reports(document):
+    """Validate current and historical manifests against one copy of the ZIP."""
     try:
         notes = list(document.notes.filter(note__startswith=REPORT_PREFIX)[:2])
         if len(notes) != 1:
             raise ParseError("Отсутствует однозначный отчёт ЭП")
-        result = json.loads(notes[0].note.split(RESULT_SEPARATOR, 1)[1])
-        key = result["evidence_id"]
-        if not re.fullmatch("[0-9a-f]{32}", key) or result["schema"] != 2:
-            raise ParseError("Неверный идентификатор набора ЭП")
-        validate_files(evidence_root() / key, result)
         with TemporaryDirectory(dir=settings.SCRATCH_DIR) as scratch:
             bundle = open_bundle(document.source_path, Path(scratch))
+            original, files = bundle.original_hash, bundle_files(bundle)
+        reports = []
+        history = document.notes.filter(note__startswith=HISTORY_PREFIX + REPORT_PREFIX)
+        for note in [notes[0], *history]:
+            result = json.loads(note.note.split(RESULT_SEPARATOR, 1)[1])
+            key = result["evidence_id"]
+            if not re.fullmatch("[0-9a-f]{32}", key) or result["schema"] != 2:
+                raise ParseError("Неверный идентификатор набора ЭП")
+            validate_files(evidence_root() / key, result)
             if (
-                not (bundle.original_hash == document.checksum == result["zip_sha256"])
-                or bundle_files(bundle) != result["files"]
+                not (original == document.checksum == result["zip_sha256"])
+                or files != result["files"]
             ):
                 raise ParseError("Нарушена целостность оригинала ЭП")
-        return key
+            reports.append(result)
+        return notes[0], reports
     except (OSError, ValueError, KeyError, TypeError, IndexError) as error:
         raise ParseError("Набор доказательств ЭП повреждён или недоступен") from error
+
+
+def verify_evidence(document):
+    return verified_reports(document)[1][0]["evidence_id"]
 
 
 def check_duplicate(checksum):
@@ -214,7 +232,8 @@ def reconcile():
     """Run after stopping imports. Never delete unlinked evidence."""
     linked = set()
     for document in Document.objects.filter(mime_type=ZIP).iterator():
-        linked.add(verify_evidence(document))
+        _, reports = verified_reports(document)
+        linked.update(r["evidence_id"] for r in reports)
     return sorted(
         p.name for p in evidence_root().iterdir() if p.is_dir() and p.name not in linked
     )
@@ -299,6 +318,88 @@ def signed_version(document):
     )
 
 
+def existing_report(document, fields, tags):
+    notes = list(document.notes.filter(note__startswith=REPORT_PREFIX)[:2])
+    instances = list(document.custom_fields.filter(field__in=fields.values()))
+    assigned = set(
+        document.tags.filter(pk__in=[t.pk for t in tags.values()]).values_list(
+            "pk", flat=True
+        )
+    )
+    if not notes and not instances and not assigned:
+        return None
+    if (
+        len(notes) == 1
+        and RESULT_SEPARATOR in notes[0].note
+        and len(instances) == len(fields)
+    ):
+        previous = json.loads(notes[0].note.split(RESULT_SEPARATOR, 1)[1])
+        expected = {
+            fields[name].pk: value for name, value in field_values(previous).items()
+        }
+        if (
+            previous["zip_sha256"] == document.checksum
+            and assigned == {tags[previous["tag"]].pk}
+            and {f.field_id for f in instances} == set(expected)
+            and all(
+                getattr(f, k) == v
+                for f in instances
+                for k, v in expected[f.field_id].items()
+            )
+        ):
+            return notes[0]
+    raise ParseError("В карточке уже есть неполный или другой результат проверки ЭП")
+
+
+def recheck(pk):
+    document = Document.objects.get(pk=pk, mime_type=ZIP, root_document_id=None)
+    before, reports = verified_reports(document)
+    result = verify_original(document.source_path)
+    text = render_note(result, RESULT_SEPARATOR)
+    # SQLite ignores SELECT FOR UPDATE. Serialize publishers sharing DATA_DIR.
+    with (
+        FileLock(settings.DATA_DIR / f"esig-recheck-{pk}.lock", timeout=30),
+        transaction.atomic(),
+    ):
+        current = Document.objects.select_for_update().get(
+            pk=pk, mime_type=ZIP, root_document_id=None
+        )
+        fields, tags = definitions()
+        note = existing_report(current, fields, tags)
+        if (
+            not note
+            or note.pk != before.pk
+            or note.note != before.note
+            or current.checksum != document.checksum
+            or result["zip_sha256"] != current.checksum
+            or result["files"] != reports[0]["files"]
+            or digest(current.source_path) != current.checksum
+        ):
+            raise ParseError("Конфликт версии отчёта или исходного ZIP")
+        if (
+            Note.objects.filter(pk=note.pk, document=current, note=before.note).update(
+                note=HISTORY_PREFIX + before.note
+            )
+            != 1
+        ):
+            raise ParseError("Конфликт версии отчёта")
+        Note.objects.create(
+            document=current,
+            note=text,
+            format=Note.Format.PLAIN,
+            user_id=current.owner_id,
+        )
+        for name, values in field_values(result).items():
+            if current.custom_fields.filter(field=fields[name]).update(**values) != 1:
+                raise ParseError("Конфликт полей ЭП")
+        old, new = tags[reports[0]["tag"]], tags[result["tag"]]
+        if old.pk != new.pk:
+            current.tags.remove(old)
+            current.tags.add(new)
+        index_after_commit(Document, current)
+    return result["tag"]
+
+
 def on_consumed(sender, document, original_file, **kwargs):
     if signed_version(document):
         raise ParseError(
@@ -316,38 +417,9 @@ def on_consumed(sender, document, original_file, **kwargs):
     if result["zip_sha256"] != zip_sha256:
         raise ParseError("Подписанный ZIP изменился во время импорта")
     fields, tags = definitions()
-    notes = list(document.notes.filter(note__startswith=REPORT_PREFIX)[:2])
-    existing_fields = list(document.custom_fields.filter(field__in=fields.values()))
-    existing_tags = set(
-        document.tags.filter(pk__in=[t.pk for t in tags.values()]).values_list(
-            "pk", flat=True
-        )
-    )
-    if notes or existing_fields or existing_tags:
-        if (
-            len(notes) == 1
-            and RESULT_SEPARATOR in notes[0].note
-            and len(existing_fields) == len(fields)
-        ):
-            previous = json.loads(notes[0].note.split(RESULT_SEPARATOR, 1)[1])
-            values = field_values(previous)
-            expected = {fields[name].pk: value for name, value in values.items()}
-            if (
-                previous["zip_sha256"] == zip_sha256
-                and existing_tags == {tags[previous["tag"]].pk}
-                and {f.field_id for f in existing_fields} == set(expected)
-                and all(
-                    getattr(f, k) == v
-                    for f in existing_fields
-                    for k, v in expected[f.field_id].items()
-                )
-            ):
-                verify_evidence(document)
-                return
-        raise ParseError(
-            "В карточке уже есть неполный или другой результат проверки ЭП"
-        )
-
+    if existing_report(document, fields, tags):
+        verify_evidence(document)
+        return
     for name, values in field_values(result).items():
         CustomFieldInstance.objects.create(
             document=document, field=fields[name], **values

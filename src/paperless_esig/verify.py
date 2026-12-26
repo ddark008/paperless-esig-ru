@@ -20,8 +20,8 @@ from paperless_esig.bundle import MIB, BundleError, open_bundle
 from paperless_esig.network import FetchError, Network
 from paperless_esig.openssl import CryptoError, OpenSSL, signature_status
 
-POLICY = "ru-cms-v2.1"
-LOCAL_TAG = "ЭП: проверена локально"
+POLICY = "ru-cms-v2.2"
+LOCAL_TAG = "ЭП: проверена с замечаниями"
 REPORT_PREFIX = "Paperless ESig RU / schema=2"
 FUTURE_SKEW = timedelta(minutes=5)
 DOCUMENT_SIGNING = "1.3.6.1.5.5.7.3.36"
@@ -103,9 +103,36 @@ def source_id(url):
     return "url-sha256:" + hashlib.sha256(url.encode()).hexdigest()
 
 
+def key_period(cert, when):
+    try:
+        periods = [
+            e["extn_value"].parsed
+            for e in cert["tbs_certificate"]["extensions"]
+            if e["extn_id"].dotted == "2.5.29.16"
+        ]
+        if not periods:
+            return state("unknown", "KEY_PERIOD_UNPROVEN")
+        (period,) = periods
+        start, end = (period[k].native for k in ("not_before", "not_after"))
+        if (not start and not end) or (start and end and start >= end):
+            return state("unknown", "KEY_PERIOD_INVALID")
+        valid = (not start or start <= when) and (not end or when < end)
+        return {
+            **(
+                state("pass", "IN_PERIOD")
+                if valid
+                else state("fail", "KEY_TIME_INVALID")
+            ),
+            "not_before": start.isoformat() if start else None,
+            "not_after": end.isoformat() if end else None,
+        }
+    except MALFORMED:
+        return state("unknown", "KEY_PERIOD_INVALID")
+
+
 def qualification(cert, when):
     return {
-        "key_period": state("unknown", "KEY_PERIOD_UNPROVEN"),
+        "key_period": key_period(cert, when),
         "accreditation": state("unknown", "ACCREDITATION_UNPROVEN"),
     }
 
@@ -772,7 +799,9 @@ class Verifier:
             else state("fail", "CERTIFICATE_TIME_INVALID"),
             **qualification(cert, when),
         }
-        status = aggregate(x["status"] for x in checks.values())
+        status = aggregate(
+            x["status"] for k, x in checks.items() if k != "accreditation"
+        )
         reason = next(x["reason"] for x in checks.values() if x["status"] == status)
         result = {
             "time": when.isoformat(),
@@ -994,25 +1023,42 @@ def bundle_files(bundle):
     ]
 
 
-def locally_verified(row):
-    if any(row[k]["status"] != "pass" for k in ("signature", "binding", "attributes")):
-        return False
-    basis = row["time_basis"]
-    if basis not in ("current", "trusted_timestamp"):
-        return False
-    assessment = row["historical" if basis == "trusted_timestamp" else "current"]
-    checks = assessment.get("checks", {})
-    if not all(
-        checks.get(k, {}).get("status") == "pass"
-        for k in ("trust", "purpose", "validity")
-    ):
-        return False
-    # An unavailable issuer can precede a conflict further up the chain.
-    revocation = row["revocation"]
-    return revocation["status"] == "pass" or (
-        revocation["reason"] == "REVOCATION_UNAVAILABLE"
-        and not any(e["status"] == "fail" for e in assessment.get("evidence", []))
-    )
+def selected_checks(row):
+    key = "historical" if row["time_basis"] == "trusted_timestamp" else "current"
+    return row[key].get("checks", {})
+
+
+def classify(signers, partial):
+    unknown = not signers
+    warning = partial
+    for row in signers:
+        checks = selected_checks(row)
+        if (
+            any(
+                row[k]["status"] == "fail"
+                for k in ("signature", "binding", "revocation")
+            )
+            or checks.get("accreditation", {}).get("status") == "fail"
+            or (
+                row["time_basis"] == "trusted_timestamp"
+                and any(
+                    checks.get(name, {}).get("status") == "fail"
+                    for name in ("validity", "key_period")
+                )
+            )
+        ):
+            return "ЭП: ошибка"
+        unknown |= row["signature"]["status"] != "pass"
+        warning |= any(row[k]["status"] != "pass" for k in STAGES)
+        warning |= any(
+            checks.get(k, {}).get("status") != "pass"
+            for k in ("validity", "purpose", "trust", "key_period")
+        )
+        if row.get("timestamp") and row["time_basis"] != "trusted_timestamp":
+            warning = True
+    if unknown:
+        return "ЭП: не удалось проверить"
+    return LOCAL_TAG if warning else "ЭП: проверена"
 
 
 def check(path: Path, directory: Path, roots=None):
@@ -1027,19 +1073,6 @@ def check(path: Path, directory: Path, roots=None):
     partial = time.monotonic() >= verifier.deadline or any(
         s.get("warnings") for s in signers
     )
-    overall = aggregate([*summary.values(), "unknown" if partial else "pass"])
-    tag = {
-        "fail": "ЭП: ошибка",
-        "unknown": "ЭП: не удалось проверить",
-        "pass": "ЭП: проверена",
-    }[overall]
-    if (
-        overall == "unknown"
-        and not partial
-        and signers
-        and all(map(locally_verified, signers))
-    ):
-        tag = LOCAL_TAG
     return {
         "schema": 2,
         "policy": POLICY,
@@ -1053,7 +1086,7 @@ def check(path: Path, directory: Path, roots=None):
         "files": bundle_files(bundle),
         "unsigned": list(bundle.unsigned),
         "summary": summary,
-        "tag": tag,
+        "tag": classify(signers, partial),
         "signers": signers,
     }
 
@@ -1088,13 +1121,7 @@ def render_note(result, separator):
         "fail": "ошибка",
         "unknown": "не удалось проверить",
     }
-    heading = REPORT_PREFIX + "\n"
-    if result["tag"] == "ЭП: ошибка":
-        for row in result["signers"]:
-            if reason := failure_reason(row):
-                heading += (
-                    f"ЭП: ошибка. {reason} ({row['signature_file']} №{row['index']})\n"
-                )
+    heading = REPORT_PREFIX + "\n" + result["tag"] + "\n"
     heading += (
         f"Проверка: {result['checked_at']}\nПроверен PDF: {result['pdf']}\n"
         f"Подпись: {labels[result['summary']['signature']]}; сертификат: {labels[result['summary']['certificate']]}; "
@@ -1105,9 +1132,36 @@ def render_note(result, separator):
         f"Набор доказательств {result.get('evidence_id', '—')}. Основание и обе оценки указаны для каждой подписи в JSON.\n"
     )
     if result["tag"] == LOCAL_TAG:
-        heading += "ЭП проверена локально. Полное доверие не подтверждено.\n"
+        heading += "Полное доверие не подтверждено.\n"
     for row in result.get("signers", []):
         heading += f"{row['file']} · {row['signature_file']} №{row['index']} — {row['time_basis']} {row.get('evaluation_time', '')}. "
+        checks = selected_checks(row)
+        period = checks.get("key_period", {})
+        stamp = row.get("timestamp")
+        if "timestamp" not in row:
+            stamp_label = "не проверена"
+        elif stamp is None:
+            stamp_label = "отсутствует"
+        elif row["time_basis"] == "trusted_timestamp":
+            stamp_label = "подтверждена"
+        else:
+            stamp_label = "отклонена"
+        heading += f"Метка времени — {stamp_label}. "
+        if reason := failure_reason(row):
+            heading += reason + " "
+        if checks:
+            heading += (
+                f"Сертификат {row.get('not_before')} — {row.get('not_after')}. "
+                f"Ключ {period.get('not_before') or '—'} — {period.get('not_after') or '—'} "
+                f"({labels[period['status']]}). Аккредитация УЦ — {labels[checks['accreditation']['status']]}. "
+            )
+        reasons = [
+            x["reason"]
+            for x in [*(row[k] for k in STAGES), *checks.values()]
+            if x["status"] != "pass"
+        ]
+        if reasons:
+            heading += ", ".join(dict.fromkeys(reasons)) + ". "
         for key, label in (("current", "Сейчас"), ("historical", "На метку")):
             assessment = row[key]
             if "certificate" in assessment:

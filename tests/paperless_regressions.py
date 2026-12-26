@@ -61,7 +61,11 @@ def evidence_lifecycle():
         document = SimpleNamespace(
             checksum=digest(source),
             source_path=source,
-            notes=SimpleNamespace(filter=lambda **_: [note]),
+            notes=SimpleNamespace(
+                filter=lambda note__startswith: (
+                    [note] if note.note.startswith(note__startswith) else []
+                )
+            ),
         )
         assert integration.verify_evidence(document) == first["evidence_id"]
         document.title = "ручная правка"
@@ -435,6 +439,161 @@ def non_renderable_pdf_is_rejected():
             assert "PDF повреждён" in str(error)
         else:
             raise AssertionError("Unreadable PDF was accepted")
+
+
+def recheck_lifecycle():
+    """Run only on the disposable release database."""
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Barrier
+
+    from django.core.management import call_command
+    from django.db import connections, transaction
+    from documents.models import Document, Tag
+
+    doc = Document.objects.get(title="signed")
+    old = doc.notes.get().note
+    tag = doc.tags.get()
+    assert tag.name == integration.LOCAL_TAG
+    with transaction.atomic():
+        Tag.objects.create(name=integration.LEGACY_TAG)
+        try:
+            integration.bootstrap()
+        except ValueError:
+            pass
+        else:
+            raise AssertionError("conflicting tag accepted")
+        transaction.set_rollback(True)
+    Tag.objects.filter(pk=tag.pk).update(name=integration.LEGACY_TAG)
+    integration.bootstrap()
+    integration.bootstrap()
+    assert doc.tags.get().pk == tag.pk and doc.tags.get().name == tag.name
+
+    # Exercise a schema 2 manifest that still names the pre-upgrade tag.
+    with transaction.atomic(), TemporaryDirectory() as scratch:
+        folder = Document.objects.get(title="folder")
+        note, reports = integration.verified_reports(folder)
+        previous = reports[0]
+        objects = integration.evidence_root() / previous["evidence_id"]
+        previous.update(tag=integration.LEGACY_TAG, policy="ru-cms-v2.1")
+        del previous["manifest_sha256"]
+        integration.store_evidence(previous, objects)
+        note.note = integration.render_note(previous, integration.RESULT_SEPARATOR)
+        note.save(update_fields=["note"])
+        original_path = Path(scratch) / "folder.zip"
+        integration.report_path(original_path).write_text(note.note)
+        integration.on_consumed(object, folder, original_path)
+        assert folder.notes.get().note == note.note
+        transaction.set_rollback(True)
+
+    doc.tags.add(Tag.objects.create(name="manual"))
+    integration.Note.objects.create(
+        document=doc,
+        note="manual note",
+        user_id=doc.owner_id,
+        format=integration.Note.Format.PLAIN,
+    )
+    call_command("esig_recheck", str(doc.pk))
+    assert doc.notes.filter(note=integration.HISTORY_PREFIX + old).exists()
+    current = integration.verify_evidence(doc)
+    assert doc.notes.count() == 3
+    original = integration.verify_original
+
+    def broken_source(path):
+        result = original(path)
+        path.write_bytes(b"changed")
+        return result
+
+    raw = doc.source_path.read_bytes()
+    try:
+        with patch.object(integration, "verify_original", broken_source):
+            integration.recheck(doc.pk)
+    except ParseError:
+        pass
+    else:
+        raise AssertionError("changed source accepted")
+    finally:
+        doc.source_path.write_bytes(raw)
+
+    def changed_pair(path):
+        result = original(path)
+        result["files"][0]["signature_sha256"] = "0" * 64
+        return result
+
+    for operation in (
+        patch.object(integration, "verify_original", changed_pair),
+        patch.object(
+            integration, "verify_original", side_effect=ParseError("interrupted")
+        ),
+        patch.object(
+            integration, "index_after_commit", side_effect=ParseError("rollback")
+        ),
+    ):
+        with operation:
+            try:
+                integration.recheck(doc.pk)
+            except ParseError:
+                pass
+            else:
+                raise AssertionError("failed publication accepted")
+        assert doc.notes.count() == 3 and integration.verify_evidence(doc) == current
+
+    gate = Barrier(2, timeout=30)
+
+    def together(path):
+        gate.wait()
+        return original(path)
+
+    def publish():
+        try:
+            return integration.recheck(doc.pk)
+        except ParseError as error:
+            assert "Конфликт версии" in str(error)
+            return "conflict"
+        finally:
+            connections.close_all()
+
+    with (
+        patch.object(integration, "verify_original", together),
+        ThreadPoolExecutor(2) as pool,
+    ):
+        assert sorted(pool.map(lambda _: publish(), range(2))) == sorted(
+            ["conflict", tag.name]
+        )
+    assert doc.notes.count() == 4
+    assert integration.verify_evidence(doc) != current
+
+    def timeout(self, pair):
+        self.deadline = 0
+        return pair_check(self, pair)
+
+    # The verifier normally runs in a subprocess. Inject the timeout before publication.
+    from paperless_esig import verify
+
+    pair_check = verify.Verifier.pair
+
+    def timed_report(path):
+        with (
+            TemporaryDirectory() as tmp,
+            patch.object(verify.Verifier, "pair", timeout),
+        ):
+            result = verify.check(path, Path(tmp))
+            assert result["partial"] and result["summary"]["signature"] == "unknown"
+            integration.store_evidence(result, Path(tmp) / "objects")
+            return result
+
+    with patch.object(integration, "verify_original", timed_report):
+        assert integration.recheck(doc.pk) == "ЭП: не удалось проверить"
+    assert doc.notes.count() == 5
+    assert (
+        "Метка времени — не проверена"
+        in doc.notes.get(note__startswith=integration.REPORT_PREFIX).note
+    )
+    call_command("esig_recheck", str(doc.pk))
+    _, reports = integration.verified_reports(doc)
+    assert len(reports) == 5
+    assert not set(integration.reconcile()).intersection(
+        r["evidence_id"] for r in reports
+    )
 
 
 if __name__ == "__main__":

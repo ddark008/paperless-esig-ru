@@ -27,7 +27,7 @@ all_volumes = [*volumes.values(), trust]
 mounts = [
     arg
     for name, volume in volumes.items()
-    for arg in ("-v", f"{volume}:/usr/src/paperless/{name}")
+    for arg in ("-v", f"{volume}:/usr/src/paperless/{name}:U")
 ]
 credentials = {"username": "esig-release", "password": secrets.token_urlsafe(18)}
 env = {
@@ -286,15 +286,17 @@ try:
     )
     notes = api(f"/api/documents/{signed['id']}/notes/")
     report = json.loads(notes[0]["note"].split("\n--- JSON ---\n", 1)[1])
-    assert report["version"] == "0.2.0"
+    assert report["version"] == "0.3.0"
     assert report["summary"]["signature"] == "pass"
     assert (
         "Отсутствует обязательная привязка к сертификату (ESS)"
         in notes[0]["note"].split("\n--- JSON ---")[0]
     )
     tags = {tag["name"]: tag for tag in api("/api/tags/?page_size=100")["results"]}
-    assert tags["ЭП: проверена локально"]["color"].lower() == "#ffda44"
-    assert signed["tags"] == [tags["ЭП: ошибка"]["id"]]  # Synthetic CMS has no ESS.
+    assert tags["ЭП: проверена с замечаниями"]["color"].lower() == "#ffda44"
+    assert signed["tags"] == [
+        tags["ЭП: проверена с замечаниями"]["id"]
+    ]  # Synthetic CMS has no ESS.
     assert len(signed["custom_fields"]) == 4 and len(signed["tags"]) == 1
     assert (
         merge([signed["id"], plain["id"]], archive_fallback=True, delete_originals=True)
@@ -325,11 +327,11 @@ try:
         ).endswith("True")
     )
     folder_doc = docs()["folder"]
-    assert folder_doc["tags"] == [tags["ЭП: проверена локально"]["id"]]
+    assert folder_doc["tags"] == [tags["ЭП: проверена с замечаниями"]["id"]]
     assert len(folder_doc["custom_fields"]) == 4
     yellow_note = api(f"/api/documents/{folder_doc['id']}/notes/")[0]["note"]
     yellow = json.loads(yellow_note.split("\n--- JSON ---\n", 1)[1])
-    assert yellow["tag"] == "ЭП: проверена локально"
+    assert yellow["tag"] == "ЭП: проверена с замечаниями"
     assert yellow["summary"] == {
         "signature": "pass",
         "binding": "pass",
@@ -383,7 +385,7 @@ try:
             "-v",
             f"{old}:/old:ro",
             "-v",
-            f"{new}:/new",
+            f"{new}:/new:U",
             "--entrypoint",
             "cp",
             args.image,
@@ -391,7 +393,7 @@ try:
             "/old/.",
             "/new/",
         )
-        mounts.extend(["-v", f"{new}:/usr/src/paperless/{name}"])
+        mounts.extend(["-v", f"{new}:/usr/src/paperless/{name}:U"])
     token = None
     url = start(args.image, True)
     token = authenticate()
@@ -437,6 +439,41 @@ for replacement in (b'changed',None):
         doc.source_path.write_bytes(original)
     assert verify_evidence(doc)==key
 """)
+    regressions = Path(__file__).with_name("paperless_regressions.py").read_text()
+    manage(
+        "scope={'__name__':'release'}; exec("
+        + repr(regressions)
+        + ",scope); scope['recheck_lifecycle']()"
+    )
+    history = api(f"/api/documents/{signed['id']}/notes/")
+    assert len(history) == 6
+    assert sum(n["note"] == "manual note" for n in history) == 1
+    assert sum(n["note"].startswith("Архив ЭП / ") for n in history) == 4
+    assert any(n["note"] == "Архив ЭП / " + notes[0]["note"] for n in history)
+    current = docs()["signed"]
+    tags = {t["name"]: t["id"] for t in api("/api/tags/?page_size=100")["results"]}
+    (latest,) = [
+        json.loads(n["note"].split("\n--- JSON ---\n", 1)[1])
+        for n in history
+        if n["note"].startswith("Paperless ESig RU /")
+    ]
+    assert latest["tag"] == "ЭП: проверена с замечаниями"
+    assert set(current["tags"]) == {tags["manual"], tags[latest["tag"]]}
+    fields = {
+        f["id"]: f["name"] for f in api("/api/custom_fields/?page_size=100")["results"]
+    }
+    assert len(current["custom_fields"]) == 4
+    assert latest["summary"]["signature"] == "pass"
+    assert (
+        latest["summary"]["certificate"] == latest["summary"]["revocation"] == "unknown"
+    )
+    assert {fields[f["field"]]: f["value"] for f in current["custom_fields"]} == {
+        "ЭП: подпись": "проверена",
+        "ЭП: сертификат": "не удалось проверить",
+        "ЭП: отзыв": "не удалось проверить",
+        "ЭП: дата проверки": latest["checked_at"][:10],
+    }
+    assert download(signed["id"], True) == base64.b64decode(fixtures["signed.zip"])
     print("Restored UID 1040, SQLite, media, search and evidence passed", flush=True)
     manage(
         "from documents.models import CustomField; "

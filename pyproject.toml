@@ -1,6 +1,6 @@
 [project]
 name = "paperless-esig-ru"
-version = "0.2.0"
+version = "0.3.0"
 description = "Detached CMS/CAdES signatures in ZIP bundles for Paperless-ngx"
 readme = "README.md"
 requires-python = ">=3.11"
